@@ -4,8 +4,9 @@ import type {
   CorsRule,
   PortMessageFromBg,
   PortMessageToBg,
+  ResponseRule,
 } from '@/lib/types';
-import { globalEnabledItem, pauseLoggingItem, rulesItem } from '@/lib/store';
+import { globalEnabledItem, pauseLoggingItem, responseRulesItem, rulesItem } from '@/lib/store';
 import { isOriginCovered } from '@/lib/permissions-core';
 import { syncRegisteredContentScripts, injectIntoOpenTabs } from '@/lib/registered-scripts';
 import { syncDnrOriginRules } from '@/lib/dnr-origin';
@@ -13,6 +14,7 @@ import {
   abortRequest,
   clearLogs,
   executeProxyRequest,
+  recordExternalLog,
   setPauseLogging,
 } from '@/lib/background-proxy';
 
@@ -22,15 +24,18 @@ const activePorts = new Set<Browser.runtime.Port>();
 
 /** 内存规则与开关缓存 */
 let rulesCache: CorsRule[] = [];
+let responseRulesCache: ResponseRule[] = [];
 let globalEnabled = true;
 
 async function reloadStateFromStorage(): Promise<void> {
-  const [rules, enabled, pause] = await Promise.all([
+  const [rules, responseRules, enabled, pause] = await Promise.all([
     rulesItem.getValue(),
+    responseRulesItem.getValue(),
     globalEnabledItem.getValue(),
     pauseLoggingItem.getValue(),
   ]);
   rulesCache = rules;
+  responseRulesCache = responseRules;
   globalEnabled = enabled;
   setPauseLogging(pause);
 }
@@ -51,16 +56,33 @@ async function getCoarseTargetOrigins(): Promise<string[]> {
   return Array.from(origins);
 }
 
+function getEnabledRewriteRules(): ResponseRule[] {
+  if (!globalEnabled) return [];
+  return responseRulesCache.filter((r) => r.enabled);
+}
+
+function safePost(port: Browser.runtime.Port, msg: PortMessageFromBg): void {
+  try {
+    port.postMessage(msg);
+  } catch {
+    activePorts.delete(port);
+  }
+}
+
+function broadcastToAll(msg: PortMessageFromBg): void {
+  for (const port of Array.from(activePorts)) {
+    safePost(port, msg);
+  }
+}
+
 async function broadcastTargetOrigins(): Promise<void> {
   const origins = await getCoarseTargetOrigins();
-  const msg: PortMessageFromBg = { type: 'target-origins', origins };
-  for (const port of Array.from(activePorts)) {
-    try {
-      port.postMessage(msg);
-    } catch {
-      activePorts.delete(port);
-    }
-  }
+  broadcastToAll({ type: 'target-origins', origins });
+}
+
+function broadcastRewriteRules(): void {
+  const rules = getEnabledRewriteRules();
+  broadcastToAll({ type: 'rewrite-rules', rules });
 }
 
 function handlePort(port: Browser.runtime.Port) {
@@ -84,6 +106,11 @@ async function handlePortMessage(port: Browser.runtime.Port, msg: PortMessageToB
     case 'get-target-origins': {
       const origins = await getCoarseTargetOrigins();
       safePost(port, { type: 'target-origins', origins });
+      safePost(port, { type: 'rewrite-rules', rules: getEnabledRewriteRules() });
+      break;
+    }
+    case 'local-log': {
+      await recordExternalLog(msg.entry);
       break;
     }
     case 'abort': {
@@ -95,6 +122,7 @@ async function handlePortMessage(port: Browser.runtime.Port, msg: PortMessageToB
         const payload = await executeProxyRequest(msg.id, msg.payload, {
           globalEnabled,
           rules: rulesCache,
+          responseRules: getEnabledRewriteRules(),
           tabUrl: port.sender?.tab?.url,
         });
         safePost(port, { type: 'res', id: msg.id, payload });
@@ -110,14 +138,6 @@ async function handlePortMessage(port: Browser.runtime.Port, msg: PortMessageToB
       }
       break;
     }
-  }
-}
-
-function safePost(port: Browser.runtime.Port, msg: PortMessageFromBg): void {
-  try {
-    port.postMessage(msg);
-  } catch {
-    activePorts.delete(port);
   }
 }
 
@@ -139,6 +159,7 @@ function scheduleReconcile(extraPermissionsOrigins?: string[]) {
         await syncDnrOriginRules(rulesCache);
         await syncRegisteredContentScripts();
         await broadcastTargetOrigins();
+        broadcastRewriteRules();
         if (toInject.length > 0) {
           await injectIntoOpenTabs(toInject);
         }
@@ -156,6 +177,7 @@ export default defineBackground(() => {
       await syncDnrOriginRules(rulesCache);
       await syncRegisteredContentScripts();
       await broadcastTargetOrigins();
+      broadcastRewriteRules();
     } catch (err) {
       console.error('[net-forge] 启动同步失败:', err);
     }
@@ -164,6 +186,7 @@ export default defineBackground(() => {
   browser.runtime.onConnect.addListener(handlePort);
 
   rulesItem.watch(() => scheduleReconcile());
+  responseRulesItem.watch(() => scheduleReconcile());
   globalEnabledItem.watch(() => scheduleReconcile());
   pauseLoggingItem.watch(async (val) => {
     setPauseLogging(!!val);

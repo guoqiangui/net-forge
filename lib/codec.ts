@@ -39,3 +39,14 @@ export function decodeText(bytes: Uint8Array | undefined, maxBytes = 50 * 1024):
   const text = new TextDecoder('utf-8', { fatal: false }).decode(slice);
   return { text, truncated };
 }
+
+export const LOG_PREVIEW_MAX_BYTES = 64 * 1024;
+
+/**
+ * 生成用于日志展示的响应/请求 Body 文本预览（后台代发与页面本地直连共用）
+ */
+export function previewBodyText(bytes: Uint8Array | undefined, _contentType?: string): string {
+  if (!bytes || bytes.byteLength === 0) return '';
+  const { text, truncated } = decodeText(bytes, LOG_PREVIEW_MAX_BYTES);
+  return truncated ? `${text}\n…(已截断预览，完整大小 ${bytes.byteLength} 字节)` : text;
+}

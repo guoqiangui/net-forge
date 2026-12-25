@@ -3,10 +3,11 @@ import { computed, onMounted, ref } from 'vue';
 import { browser } from 'wxt/browser';
 import { useNetForge } from '@/lib/useNetForge';
 import type { CorsRule } from '@/lib/types';
-import { urlToOriginPattern } from '@/lib/rules';
+import { summarizeAction } from '@/lib/response-rewriter';
 
 const {
   rules,
+  responseRules,
   globalEnabled,
   logs,
   toast,
@@ -19,6 +20,8 @@ const {
   setGlobalEnabled,
   toggleRule,
   saveRule,
+  toggleResponseRule,
+  removeResponseRule,
   openOptions,
 } = useNetForge();
 
@@ -39,6 +42,16 @@ const isHttpPage = computed(() => /^https?:\/\//i.test(currentPageUrl.value));
 const pageCanInject = computed(() => (currentPageUrl.value ? canInjectIntoPage(currentPageUrl.value) : false));
 const recentLogs = computed(() => logs.value.slice(0, 5));
 
+const activeProxyCount = computed(
+  () => rules.value.filter((r) => r.enabled && isRuleTargetGranted(r)).length,
+);
+const enabledRewriteCount = computed(() => responseRules.value.filter((r) => r.enabled).length);
+
+const bannerText = computed(() => {
+  if (!globalEnabled.value) return '全局总开关已关闭，扩展不干预任何请求';
+  return `功能已开启：代发生效中 ${activeProxyCount.value} 条 · 响应改写启用 ${enabledRewriteCount.value} 条`;
+});
+
 function formatTime(ts: number) {
   return new Date(ts).toTimeString().slice(0, 8);
 }
@@ -52,13 +65,23 @@ function shortUrl(url: string) {
   }
 }
 
+function ruleSummary(rule: CorsRule): string {
+  return rule.urlPattern;
+}
+
+function firstActionSummary(rule: { actions?: Parameters<typeof summarizeAction>[0][] }): string {
+  const first = rule.actions?.[0];
+  if (!first) return '';
+  const more = (rule.actions?.length ?? 0) > 1 ? ` 等${rule.actions!.length}项` : '';
+  return `${summarizeAction(first)}${more}`;
+}
+
 async function grantCurrentPageInject() {
   if (!currentPageUrl.value) return;
   await requestInjectForPage(currentPageUrl.value);
 }
 
-/** 一键为本网页添加跨域规则：把当前域名或用户输入的 API origin 配好 */
-async function handleQuickAdd() {
+async function handleQuickAddProxy() {
   const target = quickOrigin.value.trim() || currentPageUrl.value;
   const targetOrigin = target.includes('://') ? target : `http://${target}`;
   try {
@@ -73,9 +96,7 @@ async function handleQuickAdd() {
     });
     quickBusy.value = false;
     if (ok) {
-      // 申请接口代发权限（直接在点击流程中）
       await requestPermissionForOrigin(origin);
-      // 如果当前页还没有注入权限，一并申请（两个手势请求串行在部分浏览器第二次可能丢手势，单独提示）
       if (currentPageUrl.value && !canInjectIntoPage(currentPageUrl.value)) {
         openOptions('permissions');
       } else {
@@ -90,6 +111,12 @@ async function handleQuickAdd() {
 async function handleTargetAuthorize(rule: CorsRule) {
   await requestPermissionForOrigin(rule.targetOrigin);
 }
+
+async function handleDeleteRewrite(id: string, name: string) {
+  if (window.confirm(`确定删除改写规则「${name}」吗？`)) {
+    await removeResponseRule(id);
+  }
+}
 </script>
 
 <template>
@@ -99,10 +126,10 @@ async function handleTargetAuthorize(rule: CorsRule) {
         <span class="logo">NF</span>
         <div>
           <div class="title">net-forge</div>
-          <div class="subtitle">后台代发 · 绕过预检与 CORS</div>
+          <div class="subtitle">允许跨域 · 接口响应改写</div>
         </div>
       </div>
-      <label class="switch" :title="globalEnabled ? '点击全局关闭' : '点击全局开启'">
+      <label class="switch" :title="globalEnabled ? '全局总开关（同时控制代发与改写），点击全部暂停' : '点击恢复扩展全部功能'">
         <input
           type="checkbox"
           :checked="globalEnabled"
@@ -113,7 +140,7 @@ async function handleTargetAuthorize(rule: CorsRule) {
     </header>
 
     <div class="banner" :class="globalEnabled ? 'ok' : 'off'">
-      {{ globalEnabled ? '跨域代发已开启' : '全局开关已关闭，所有请求直连' }}
+      {{ bannerText }}
     </div>
 
     <!-- 当前网页注入权限 -->
@@ -128,44 +155,81 @@ async function handleTargetAuthorize(rule: CorsRule) {
       <template v-else>
         <div class="page-url" :title="currentPageUrl">{{ currentPageUrl }}</div>
         <div v-if="!pageCanInject" class="warn-row">
-          <span class="warn-text">未允许在此网页注入拦截器</span>
+          <span class="warn-text">未允许在此网页拦截 fetch / XHR</span>
           <button class="btn btn-sm btn-primary" @click="grantCurrentPageInject">允许此页</button>
         </div>
         <div v-else class="ok-row">✓ 已允许在此网页拦截 fetch / XHR</div>
       </template>
-      <div class="hint">提示：前端页面需要注入权限，目标接口需要代发权限，两者独立。</div>
+      <div class="hint">注入权限让扩展能接管本网页的请求，与下方代发规则的「接口权限」相互独立。</div>
     </section>
 
-    <!-- 网页拦截总开关（快捷） -->
     <section v-if="!hasFullInject" class="quick-bar">
       <button class="btn btn-sm btn-outline block" @click="requestFullInjectPermission">
         一键允许在所有网页注入拦截器（http/https）
       </button>
     </section>
 
-    <!-- 规则列表 -->
+    <!-- 独立块 1：响应改写规则 -->
+    <section class="card rewrite-card">
+      <div class="card-head">
+        <span class="card-title">响应改写规则（启用 {{ enabledRewriteCount }}/{{ responseRules.length }}）</span>
+        <button class="link-btn" @click="openOptions('rewrite')">管理全部</button>
+      </div>
+      <div class="card-desc">改接口返回的状态码、字段或 Mock 数据。<strong>只改响应内容在这里配即可，无需配置下方代发规则。</strong></div>
+
+      <div v-if="responseRules.length === 0" class="empty-rewrite">
+        <div class="muted">暂无改写规则</div>
+      </div>
+      <ul v-else class="rule-list">
+        <li v-for="rule in responseRules.slice(0, 5)" :key="rule.id" class="rule-item">
+          <label class="rule-check" title="启用 / 停用此改写规则">
+            <input
+              type="checkbox"
+              :checked="rule.enabled"
+              @change="(e) => toggleResponseRule(rule.id, (e.target as HTMLInputElement).checked)"
+            />
+          </label>
+          <div class="rule-body rw-link" title="点击去 Options 查看 / 编辑" @click="openOptions('rewrite')">
+            <div class="rule-name" :title="rule.name">{{ rule.name }}</div>
+            <div class="rule-sub" :title="`${rule.urlPattern}｜${firstActionSummary(rule)}`">
+              {{ rule.urlPattern }}
+              <span v-if="firstActionSummary(rule)" class="rw-summary"> · {{ firstActionSummary(rule) }}</span>
+            </div>
+          </div>
+          <button
+            class="del-mini"
+            title="删除此改写规则"
+            @click="handleDeleteRewrite(rule.id, rule.name)"
+          >
+            ×
+          </button>
+        </li>
+      </ul>
+
+      <button
+        class="btn btn-sm btn-purple block"
+        style="margin-top: 8px"
+        @click="openOptions('rewrite', undefined, undefined, true)"
+      >
+        + 新建响应改写规则
+      </button>
+    </section>
+
+    <!-- 独立块 2：跨域代发规则 -->
     <section class="card">
       <div class="card-head">
-        <span class="card-title">跨域规则（{{ rules.filter((r) => r.enabled).length }}/{{ rules.length }}）</span>
+        <span class="card-title">跨域代发规则（生效 {{ activeProxyCount }}/{{ rules.length }}）</span>
         <button class="link-btn" @click="openOptions('rules')">管理全部</button>
       </div>
+      <div class="card-desc">让扩展后台代替页面去请求接口，用于<strong>服务端未放行 CORS</strong> 或预检被 403 拒绝的场景。</div>
 
       <div v-if="rules.length === 0" class="empty">
-        <div class="muted" style="margin-bottom: 8px">暂无规则，可快速添加当前页或指定接口域：</div>
-        <div class="quick-add">
-          <input
-            v-model="quickOrigin"
-            class="input"
-            placeholder="目标接口域，如 http://localhost:8787"
-            @keydown.enter="handleQuickAdd"
-          />
-          <button class="btn btn-sm btn-primary" :disabled="quickBusy" @click="handleQuickAdd">添加并授权</button>
-        </div>
+        <div class="muted" style="margin-bottom: 8px">暂无代发规则（未配置代发的请求均由页面原生直连）</div>
       </div>
 
       <ul v-else class="rule-list">
         <li v-for="rule in rules.slice(0, 6)" :key="rule.id" class="rule-item">
-          <label class="rule-check">
+          <label class="rule-check" title="启用 / 停用此代发规则">
             <input
               type="checkbox"
               :checked="rule.enabled"
@@ -174,40 +238,65 @@ async function handleTargetAuthorize(rule: CorsRule) {
           </label>
           <div class="rule-body">
             <div class="rule-name" :title="rule.urlPattern">{{ rule.name }}</div>
-            <div class="rule-sub" :title="rule.urlPattern">{{ rule.urlPattern }}</div>
+            <div class="rule-sub" :title="rule.urlPattern">{{ ruleSummary(rule) }}</div>
           </div>
           <div class="rule-action">
-            <span v-if="isRuleTargetGranted(rule)" class="badge badge-green">已授权</span>
-            <button
-              v-else
-              class="btn btn-xs btn-warn"
-              :title="`点击授权 ${rule.targetOrigin}（若当前网页未注入拦截器，需同时允许当前页）`"
-              @click="handleTargetAuthorize(rule)"
-            >
-              授权接口
-            </button>
+            <template v-if="!rule.enabled">
+              <span class="badge badge-gray">已停用</span>
+              <button
+                v-if="!isRuleTargetGranted(rule)"
+                class="btn btn-xs btn-outline-sm"
+                @click="handleTargetAuthorize(rule)"
+              >
+                授权接口
+              </button>
+            </template>
+            <template v-else-if="isRuleTargetGranted(rule)">
+              <span class="badge badge-green">代发生效中</span>
+            </template>
+            <template v-else>
+              <span class="badge badge-amber" title="规则已勾选，但未授予接口权限，后台不会代发">未生效·未授权</span>
+              <button
+                class="btn btn-xs btn-warn"
+                :title="`授权 ${rule.targetOrigin} 后此规则才会开始代发`"
+                @click="handleTargetAuthorize(rule)"
+              >
+                授权
+              </button>
+            </template>
           </div>
         </li>
       </ul>
 
-      <button class="btn btn-sm btn-primary block" style="margin-top: 10px" @click="openOptions('rules')">
-        + 新建规则（URL 匹配 / 自定义头 / Origin 策略）
+      <div class="quick-add" style="margin-top: 8px">
+        <input
+          v-model="quickOrigin"
+          class="input"
+          placeholder="目标接口 Origin，如 https://api.xxx.com"
+          @keydown.enter="handleQuickAddProxy"
+        />
+        <button class="btn btn-sm btn-primary" :disabled="quickBusy" @click="handleQuickAddProxy">添加并授权</button>
+      </div>
+      <button class="link-btn block-link" style="margin-top: 6px" @click="openOptions('rules')">
+        高级代发规则（自定义头 / Origin 策略 / 方法过滤）→
       </button>
     </section>
 
-    <!-- 最近日志 -->
+    <!-- 最近日志（含代发与本地直连） -->
     <section class="card">
       <div class="card-head">
-        <span class="card-title">最近请求（代发面板）</span>
+        <span class="card-title">最近请求</span>
         <button class="link-btn" @click="openOptions('logs')">完整日志</button>
       </div>
-      <div v-if="recentLogs.length === 0" class="muted">暂无代发记录</div>
+      <div v-if="recentLogs.length === 0" class="muted">暂无请求记录（走代发或被改写的直连请求会出现在这里）</div>
       <ul v-else class="log-list">
         <li v-for="log in recentLogs" :key="log.id" class="log-item" @click="openOptions('logs')">
           <span class="status-pill" :class="log.ok ? 's-ok' : log.handled ? 's-err' : 's-skip'">
             {{ log.status || (log.handled ? 'ERR' : '直连') }}
           </span>
-          <span class="log-url" :title="log.url">{{ shortUrl(log.url) }}</span>
+          <span class="log-url" :title="log.url">
+            <span v-if="log.modified" class="tag-mod">改</span>{{ shortUrl(log.url) }}
+          </span>
           <span class="log-time">{{ formatTime(log.time) }}</span>
         </li>
       </ul>
@@ -312,15 +401,28 @@ async function handleTargetAuthorize(rule: CorsRule) {
   padding: 10px 12px;
   margin-bottom: 10px;
 }
+.rewrite-card {
+  border-color: #ddd6fe;
+}
 .card-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
 }
 .card-title {
   font-weight: 600;
   font-size: 12.5px;
+}
+.card-desc {
+  font-size: 11px;
+  color: #64748b;
+  line-height: 1.45;
+  margin-bottom: 6px;
+}
+.card-desc strong {
+  color: #475569;
+  font-weight: 600;
 }
 .quick-bar {
   margin-bottom: 10px;
@@ -359,7 +461,7 @@ async function handleTargetAuthorize(rule: CorsRule) {
 }
 .badge {
   display: inline-block;
-  font-size: 11px;
+  font-size: 10.5px;
   padding: 1px 6px;
   border-radius: 999px;
   white-space: nowrap;
@@ -372,18 +474,24 @@ async function handleTargetAuthorize(rule: CorsRule) {
   background: #f1f5f9;
   color: #64748b;
 }
+.badge-amber {
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #fde68a;
+}
 .btn {
   border: none;
   border-radius: 6px;
   font-weight: 500;
   line-height: 1.5;
+  cursor: pointer;
 }
 .btn-sm {
   padding: 4px 10px;
   font-size: 12px;
 }
 .btn-xs {
-  padding: 2px 8px;
+  padding: 2px 6px;
   font-size: 11px;
 }
 .btn-primary {
@@ -393,7 +501,20 @@ async function handleTargetAuthorize(rule: CorsRule) {
 .btn-primary:hover {
   background: #4338ca;
 }
+.btn-purple {
+  background: #f5f3ff;
+  color: #5b21b6;
+  border: 1px solid #ddd6fe;
+}
+.btn-purple:hover {
+  background: #ede9fe;
+}
 .btn-outline {
+  background: #fff;
+  color: #4338ca;
+  border: 1px solid #c7d2fe;
+}
+.btn-outline-sm {
   background: #fff;
   color: #4338ca;
   border: 1px solid #c7d2fe;
@@ -410,12 +531,18 @@ async function handleTargetAuthorize(rule: CorsRule) {
   display: block;
   width: 100%;
 }
+.block-link {
+  display: block;
+  text-align: center;
+  font-size: 11px;
+}
 .link-btn {
   background: none;
   border: none;
   color: #4f46e5;
   font-size: 12px;
   padding: 0;
+  cursor: pointer;
 }
 .link-btn:hover {
   text-decoration: underline;
@@ -452,9 +579,16 @@ async function handleTargetAuthorize(rule: CorsRule) {
 .rule-item:last-child {
   border-bottom: none;
 }
+.rule-check input {
+  margin: 0;
+  cursor: pointer;
+}
 .rule-body {
   flex: 1;
   min-width: 0;
+}
+.rw-link {
+  cursor: pointer;
 }
 .rule-name {
   font-size: 12.5px;
@@ -469,6 +603,32 @@ async function handleTargetAuthorize(rule: CorsRule) {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.rw-summary {
+  color: #7c3aed;
+}
+.rule-action {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  flex-shrink: 0;
+}
+.del-mini {
+  border: none;
+  background: transparent;
+  color: #cbd5e1;
+  font-size: 16px;
+  line-height: 1;
+  padding: 2px 4px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+.del-mini:hover {
+  color: #ef4444;
+}
+.empty-rewrite {
+  padding: 4px 0 2px;
 }
 .log-item {
   display: flex;
@@ -508,6 +668,16 @@ async function handleTargetAuthorize(rule: CorsRule) {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.tag-mod {
+  display: inline-block;
+  background: #f3e8ff;
+  color: #7e22ce;
+  font-size: 10px;
+  border-radius: 3px;
+  padding: 0 3px;
+  margin-right: 4px;
+  vertical-align: 1px;
+}
 .log-time {
   color: #94a3b8;
   font-size: 10.5px;
@@ -519,10 +689,9 @@ async function handleTargetAuthorize(rule: CorsRule) {
   bottom: 10px;
   background: rgba(15, 23, 42, 0.92);
   color: #fff;
-  padding: 8px 12px;
-  border-radius: 6px;
   font-size: 12px;
+  padding: 7px 10px;
+  border-radius: 6px;
   text-align: center;
-  z-index: 20;
 }
 </style>

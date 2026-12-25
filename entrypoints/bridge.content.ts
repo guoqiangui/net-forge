@@ -4,6 +4,7 @@ import {
   MSG_NS,
   type PortMessageFromBg,
   type PortMessageToBg,
+  type ResponseRule,
   type WindowEnvelope,
 } from '@/lib/types';
 
@@ -22,11 +23,17 @@ export default defineContentScript({
     let connecting = false;
     let disposed = false;
     let cachedOrigins: string[] = [];
+    let cachedRewriteRules: ResponseRule[] = [];
 
     const postToPage = (msg: WindowEnvelope) => {
       // 同源同 window 内投递消息，使用 '*' 避免 about:blank / 沙箱 iframe 下 location.origin === 'null' 抛错
       // 协议内部有 ns + dir 校验，不对外泄露（不会跨 window 传播）
       window.postMessage(msg, '*');
+    };
+
+    const syncCachedRulesToPage = () => {
+      postToPage({ ns: MSG_NS, dir: 'ext-to-page', type: 'target-origins', origins: cachedOrigins });
+      postToPage({ ns: MSG_NS, dir: 'ext-to-page', type: 'rewrite-rules', rules: cachedRewriteRules });
     };
 
     const ensurePort = (): Browser.runtime.Port | null => {
@@ -56,6 +63,9 @@ export default defineContentScript({
           } else if (raw.type === 'target-origins') {
             cachedOrigins = raw.origins;
             postToPage({ ns: MSG_NS, dir: 'ext-to-page', type: 'target-origins', origins: raw.origins });
+          } else if (raw.type === 'rewrite-rules') {
+            cachedRewriteRules = raw.rules;
+            postToPage({ ns: MSG_NS, dir: 'ext-to-page', type: 'rewrite-rules', rules: raw.rules });
           }
         });
         p.onDisconnect.addListener(() => {
@@ -83,12 +93,20 @@ export default defineContentScript({
 
     const handleContextInvalidated = () => {
       disposed = true;
-      // 通知 MAIN world 释放所有挂起请求并回退原生网络请求
+      cachedOrigins = [];
+      cachedRewriteRules = [];
+      // 通知 MAIN world 释放所有挂起请求并回退原生网络请求，同时关闭本地改写
       postToPage({
         ns: MSG_NS,
         dir: 'ext-to-page',
         type: 'target-origins',
         origins: [],
+      });
+      postToPage({
+        ns: MSG_NS,
+        dir: 'ext-to-page',
+        type: 'rewrite-rules',
+        rules: [],
       });
     };
 
@@ -97,9 +115,18 @@ export default defineContentScript({
       const data = event.data as WindowEnvelope | null;
       if (!data || data.ns !== MSG_NS || data.dir !== 'page-to-ext') return;
 
+      if (data.type === 'local-log') {
+        // 本地直连改写的日志上报：尽力而为，不阻塞页面业务响应
+        if (!disposed) {
+          const p = ensurePort();
+          p?.postMessage({ type: 'local-log', entry: data.entry } satisfies PortMessageToBg);
+        }
+        return;
+      }
+
       if (data.type === 'hello') {
         const p = ensurePort();
-        postToPage({ ns: MSG_NS, dir: 'ext-to-page', type: 'target-origins', origins: cachedOrigins });
+        syncCachedRulesToPage();
         p?.postMessage({ type: 'get-target-origins' } satisfies PortMessageToBg);
         return;
       }

@@ -1,13 +1,16 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { browser } from 'wxt/browser';
-import type { CorsRule, ProxyLogEntry } from './types';
-import { globalEnabledItem, pauseLoggingItem, rulesItem } from './store';
+import type { CorsRule, ProxyLogEntry, ResponseRule } from './types';
+import { globalEnabledItem, pauseLoggingItem, responseRulesItem, rulesItem } from './store';
 import { createDefaultRule, normalizeTargetOrigin, urlToOriginPattern } from './rules';
+import { createDefaultResponseRule, validateResponseRule } from './response-rewriter';
 import { getGrantedOrigins, originToExactPattern, removeOrigins, requestOrigins } from './permissions';
 import { hasFullInjectGrant, isOriginCovered } from './permissions-core';
+import { sanitizeCorsRules, sanitizeResponseRules } from './storage-sanitize';
 
 export function useNetForge() {
   const rules = ref<CorsRule[]>([]);
+  const responseRules = ref<ResponseRule[]>([]);
   const globalEnabled = ref(true);
   const pauseLogging = ref(false);
   const grantedOrigins = ref<string[]>([]);
@@ -28,20 +31,22 @@ export function useNetForge() {
   }
 
   async function loadAll() {
-    const [r, g, p, l] = await Promise.all([
+    const [r, rr, g, p, l] = await Promise.all([
       rulesItem.getValue(),
+      responseRulesItem.getValue(),
       globalEnabledItem.getValue(),
       pauseLoggingItem.getValue(),
       browser.storage.session.get('logs'),
     ]);
-    rules.value = r;
+    rules.value = sanitizeCorsRules(r);
+    responseRules.value = sanitizeResponseRules(rr);
     globalEnabled.value = g;
     pauseLogging.value = p;
     logs.value = Array.isArray(l.logs) ? (l.logs as ProxyLogEntry[]) : [];
     await refreshPermissions();
   }
 
-  /** 是否已开启「全网网页拦截授权」（所有 http/https 页面都能注入拦截脚本） */
+  /** 是否已开启「全网网页拦截授权」（所有 http/https 页面都能注入拦截器） */
   const hasFullInject = computed(() => hasFullInjectGrant(grantedOrigins.value));
 
   /** 是否能在指定网页 URL 中注入拦截器 */
@@ -162,6 +167,66 @@ export function useNetForge() {
     showToast('已删除规则');
   }
 
+  // =========================================================================
+  // 响应改写规则 CRUD
+  // =========================================================================
+  async function saveResponseRulesBatch(inputs: Array<Partial<ResponseRule> & { id?: string }>): Promise<boolean> {
+    const list = [...responseRules.value];
+    for (const input of inputs) {
+      const err = validateResponseRule(input);
+      if (err) {
+        showToast(err);
+        return false;
+      }
+      const normalized: ResponseRule = createDefaultResponseRule({
+        ...input,
+        id: input.id || crypto.randomUUID(),
+        name: (input.name || '').trim() || input.urlPattern!.trim(),
+        urlPattern: input.urlPattern!.trim(),
+        methods: input.methods ? input.methods.map((m) => m.toUpperCase()) : [],
+        onlyWhenStatus: input.onlyWhenStatus ?? null,
+        stopOnMatch: !!input.stopOnMatch,
+        actions: (input.actions ?? []).map((a) => ({ ...a })),
+      });
+      const idx = list.findIndex((r) => r.id === normalized.id);
+      if (idx >= 0) list[idx] = normalized;
+      else list.unshift(normalized);
+    }
+    responseRules.value = list;
+    await responseRulesItem.setValue(list);
+    showToast(`已保存 ${inputs.length} 条响应改写规则`);
+    return true;
+  }
+
+  async function saveResponseRule(input: Partial<ResponseRule> & { id?: string }): Promise<boolean> {
+    return saveResponseRulesBatch([input]);
+  }
+
+  async function toggleResponseRule(id: string, enabled: boolean) {
+    const next = responseRules.value.map((r) => (r.id === id ? { ...r, enabled } : r));
+    responseRules.value = next;
+    await responseRulesItem.setValue(next);
+  }
+
+  async function removeResponseRule(id: string) {
+    const next = responseRules.value.filter((r) => r.id !== id);
+    responseRules.value = next;
+    await responseRulesItem.setValue(next);
+    showToast('已删除改写规则');
+  }
+
+  async function moveResponseRule(id: string, delta: -1 | 1) {
+    const next = [...responseRules.value];
+    const idx = next.findIndex((r) => r.id === id);
+    const target = idx + delta;
+    if (idx < 0 || target < 0 || target >= next.length) return;
+    const tmp = next[idx]!;
+    next[idx] = next[target]!;
+    next[target] = tmp;
+    responseRules.value = next;
+    await responseRulesItem.setValue(next);
+  }
+
   async function setGlobalEnabled(value: boolean) {
     globalEnabled.value = value;
     await globalEnabledItem.setValue(value);
@@ -177,7 +242,7 @@ export function useNetForge() {
     logs.value = [];
   }
 
-  function handleStorageSessionChange(changes: Record<string, { newValue?: unknown }>, areaName: string) {
+  function handleStorageChange(changes: Record<string, { newValue?: unknown }>, areaName: string) {
     if (areaName === 'session' && changes.logs) {
       const next = changes.logs.newValue;
       if (Array.isArray(next)) {
@@ -194,17 +259,23 @@ export function useNetForge() {
         logs.value = [];
       }
     }
+    if (areaName === 'local' && changes.responseRules) {
+      responseRules.value = sanitizeResponseRules(changes.responseRules.newValue);
+    }
+    if (areaName === 'local' && changes.rules) {
+      rules.value = sanitizeCorsRules(changes.rules.newValue);
+    }
   }
 
   onMounted(async () => {
     await loadAll();
-    browser.storage.onChanged.addListener(handleStorageSessionChange);
+    browser.storage.onChanged.addListener(handleStorageChange);
     browser.permissions.onAdded.addListener(refreshPermissions);
     browser.permissions.onRemoved.addListener(refreshPermissions);
   });
 
   onUnmounted(() => {
-    browser.storage.onChanged.removeListener(handleStorageSessionChange);
+    browser.storage.onChanged.removeListener(handleStorageChange);
     browser.permissions.onAdded.removeListener(refreshPermissions);
     browser.permissions.onRemoved.removeListener(refreshPermissions);
     if (toastTimer) clearTimeout(toastTimer);
@@ -213,12 +284,16 @@ export function useNetForge() {
   function openOptions(
     tab = 'rules',
     prefill?: { targetOrigin?: string; urlPattern?: string; name?: string },
+    rewritePrefill?: Partial<ResponseRule>,
+    openNewRewriteForm?: boolean,
   ) {
     void browser.storage.session
       .set({
         optionsIntent: {
           tab,
           prefill: prefill ?? null,
+          rewritePrefill: rewritePrefill ?? null,
+          openNewRewriteForm: !!openNewRewriteForm,
           ts: Date.now(),
         },
       })
@@ -229,6 +304,7 @@ export function useNetForge() {
 
   return {
     rules,
+    responseRules,
     globalEnabled,
     pauseLogging,
     grantedOrigins,
@@ -249,6 +325,11 @@ export function useNetForge() {
     saveRulesBatch,
     toggleRule,
     removeRule,
+    saveResponseRule,
+    saveResponseRulesBatch,
+    toggleResponseRule,
+    removeResponseRule,
+    moveResponseRule,
     setGlobalEnabled,
     setPauseLogging,
     clearAllLogs,

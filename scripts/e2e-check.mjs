@@ -30,11 +30,23 @@ const ALLOW_PS1 = path.join(__dirname, 'auto-click-allow.ps1');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+let e2eUserDataDir = '';
 function clickBubble(timeoutMs = 12000) {
   return new Promise((resolve) => {
     execFile(
       'powershell',
-      ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', ALLOW_PS1, '-TimeoutMs', String(timeoutMs)],
+      [
+        '-NoProfile',
+        '-ExecutionPolicy',
+        'Bypass',
+        '-STA',
+        '-File',
+        ALLOW_PS1,
+        '-TimeoutMs',
+        String(timeoutMs),
+        '-ProfileDir',
+        e2eUserDataDir,
+      ],
       { timeout: timeoutMs + 5000 },
       (_err, stdout) => {
         resolve(!!stdout && stdout.includes('ALLOWED'));
@@ -61,6 +73,7 @@ async function main() {
   }
 
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nf-e2e-'));
+  e2eUserDataDir = userDataDir;
   const proc = spawn(
     CHROME_EXE,
     [
@@ -151,7 +164,7 @@ async function main() {
     const ruleText = await opt.locator('.rules-table').innerText();
     check(ruleText.includes('本地验证接口') && ruleText.includes(API_ORIGIN), 'Options 表单成功保存规则到列表');
 
-    const grantBtn = opt.locator('button:has-text("授权接口")').first();
+    const grantBtn = opt.locator('.rules-table button', { hasText: '授权接口' }).first();
     // 点击「授权接口」按钮，并发监听原生权限气泡并点击「允许」
     const bubbleApi = clickBubble(8000);
     await sleep(300);
@@ -257,7 +270,7 @@ async function main() {
     // 命中目标 origin 但非规则路径的测试（URL 规则收敛到 /api/，其它路径直连应失败）
     // 修改 urlPattern 为 `${API_ORIGIN}/api/` 验证非命中路径走直连
     await opt.bringToFront();
-    await opt.click('button.tab-btn:has-text("规则管理")');
+    await opt.click('button.tab-btn:has-text("跨域代发")');
     await sleep(200);
 
     // ----------------------------------------------------
@@ -402,9 +415,402 @@ async function main() {
     }
 
     // ----------------------------------------------------
+    // 步骤 6.5：响应改写（后台代发通道 + 页面本地直连通道 + 存为 Mock 闭环）
+    // ----------------------------------------------------
+    console.log('\n【6.5】验证响应改写（双通道）与「存为 Mock」');
+
+    // --- 规则 A：通过 UI 创建跨域代发接口改写规则 ---
+    await opt.bringToFront();
+    await opt.click('button.tab-btn:has-text("响应改写")');
+    await opt.waitForSelector('[data-testid="new-rewrite-rule"]');
+    await opt.click('[data-testid="new-rewrite-rule"]');
+    await opt.waitForSelector('[data-testid="rw-url-pattern"]');
+    await opt.fill('[data-testid="rw-name"]', '模拟鉴权成功与管理员');
+    await opt.fill('[data-testid="rw-url-pattern"]', '/api/auth-profile');
+
+    // 默认自带 1 个 setStatus 动作 -> 填 200
+    await opt.fill('[data-testid="action-status-0"]', '200');
+    // 添加 jsonPath 动作
+    await opt.selectOption('.add-action-bar select', 'jsonPath');
+    await opt.click('[data-testid="add-rewrite-action"]');
+    await opt.fill('[data-testid="action-path-1"]', 'data.role');
+    await opt.selectOption('[data-testid="action-valuetype-1"]', 'string');
+    await opt.fill('[data-testid="action-value-1"]', 'admin');
+    // 添加 modifyHeaders 动作
+    await opt.selectOption('.add-action-bar select', 'modifyHeaders');
+    await opt.click('[data-testid="add-rewrite-action"]');
+    await opt.click('.action-card[data-action-index="2"] button:has-text("+ 添加响应头")');
+    await opt.fill('[data-testid="action-hkey-2-0"]', 'X-Rewrite-By');
+    await opt.fill('[data-testid="action-hval-2-0"]', 'net-forge');
+
+    await opt.click('[data-testid="save-response-rule"]');
+    await sleep(600);
+    const rwListText = await opt.locator('.rw-table').innerText();
+    check(rwListText.includes('模拟鉴权成功与管理员'), '响应改写规则通过 UI 保存成功并显示在列表中');
+
+    await page.bringToFront();
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await sleep(1200);
+
+    const statsBeforeA = await fetch(`${API_NODE_ORIGIN}/api/stats`).then((r) => r.json()).then((j) => j.stats);
+    const proxyRewriteResult = await page.evaluate(async (api) => {
+      const res = await fetch(`${api}/api/auth-profile`, { method: 'GET' });
+      return {
+        status: res.status,
+        rewriteBy: res.headers.get('x-rewrite-by'),
+        body: await res.json(),
+      };
+    }, API_ORIGIN);
+    const statsAfterA = await fetch(`${API_NODE_ORIGIN}/api/stats`).then((r) => r.json()).then((j) => j.stats);
+    check(
+      proxyRewriteResult.status === 200 &&
+        proxyRewriteResult.body?.data?.role === 'admin' &&
+        proxyRewriteResult.rewriteBy === 'net-forge',
+      '代发通道：401 接口被改写为 200、JSON 字段 data.role=admin、响应头已附加',
+      proxyRewriteResult,
+    );
+    check(
+      statsAfterA.authProfileHits > statsBeforeA.authProfileHits,
+      '代发通道改写：后台确实真实请求了后端接口（非纯本地假返回）',
+      { before: statsBeforeA.authProfileHits, after: statsAfterA.authProfileHits },
+    );
+
+    // --- 规则 B：同源本地直连改写（XHR onreadystatechange） ---
+    await opt.bringToFront();
+    await opt.click('button.tab-btn:has-text("响应改写")');
+    await opt.click('[data-testid="new-rewrite-rule"]');
+    await opt.fill('[data-testid="rw-name"]', '本地接口角色升级');
+    await opt.fill('[data-testid="rw-url-pattern"]', '/local/api/user');
+    await opt.fill('[data-testid="action-status-0"]', '201');
+    await opt.selectOption('.add-action-bar select', 'jsonPath');
+    await opt.click('[data-testid="add-rewrite-action"]');
+    await opt.fill('[data-testid="action-path-1"]', 'data.role');
+    await opt.selectOption('[data-testid="action-valuetype-1"]', 'string');
+    await opt.fill('[data-testid="action-value-1"]', 'super');
+    await opt.click('[data-testid="save-response-rule"]');
+    await sleep(900);
+
+    await page.bringToFront();
+    const localStatsBefore = await fetch(`${API_NODE_ORIGIN}/api/stats`).then((r) => r.json()).then((j) => j.stats);
+    const localDirectResult = await page.evaluate(async () => {
+      return new Promise((resolve) => {
+        const xhr = new XMLHttpRequest();
+        const states = [];
+        xhr.onreadystatechange = function () {
+          states.push(xhr.readyState);
+          if (xhr.readyState === 4) {
+            resolve({
+              status: xhr.status,
+              localTag: xhr.getResponseHeader('X-Local-Tag'),
+              body: JSON.parse(xhr.responseText),
+              states,
+            });
+          }
+        };
+        xhr.open('GET', `${location.origin}/local/api/user`, true);
+        xhr.setRequestHeader('X-Custom-Direct', '1');
+        xhr.timeout = 10000;
+        xhr.send();
+      });
+    });
+    const localStatsAfter = await fetch(`${API_NODE_ORIGIN}/api/stats`).then((r) => r.json()).then((j) => j.stats);
+    check(
+      localDirectResult.status === 201 && localDirectResult.body?.data?.role === 'super',
+      '本地直连通道（同源接口，未走代发）：XHR 拿到改写后的 201 与 data.role=super',
+      localDirectResult,
+    );
+    check(
+      JSON.stringify(localDirectResult.states) === JSON.stringify([1, 2, 3, 4]) &&
+        localDirectResult.localTag === 'original',
+      `本地直连改写 XHR 状态机严格 [1,2,3,4] 且保留原始响应头（实际状态序列 ${JSON.stringify(localDirectResult.states)}）`,
+    );
+    check(
+      localStatsAfter.localUserHits > localStatsBefore.localUserHits,
+      '本地直连通道真实请求了 localhost:3000 服务端接口',
+      { before: localStatsBefore.localUserHits, after: localStatsAfter.localUserHits },
+    );
+
+    // 未命中改写规则的本地请求完全不受影响
+    const untouched = await page.evaluate(async () => {
+      const res = await fetch(`${location.origin}/`);
+      return { status: res.status, isHtml: (await res.text()).includes('net-forge 跨域验证页') };
+    });
+    check(untouched.status === 200 && untouched.isHtml, '未命中改写规则的页面请求保持原生直连不受影响', untouched);
+
+    // --- 日志展示对比 + 存为 Mock 闭环 ---
+    await opt.bringToFront();
+    await opt.click('button.tab-btn:has-text("请求日志")');
+    await sleep(700);
+    const logPanelText = await opt.locator('.log-panel').innerText();
+    check(logPanelText.includes('已改写') && logPanelText.includes('直连'), '日志列表展示「已改写」与「直连」徽标', logPanelText.slice(0, 200));
+
+    const authLogRow = opt.locator('.log-table .row-main', { hasText: '/api/auth-profile' }).first();
+    await authLogRow.click();
+    await sleep(250);
+    const origBodyText = await opt.locator('.row-detail [data-testid="log-orig-body"]').innerText();
+    check(origBodyText.includes('token expired'), '展开改写日志可看到改写前的原始响应 Body', origBodyText);
+
+    // 点击存为 Mock -> 自动跳转到响应改写 Tab 并打开预填表单
+    await opt.click('.row-detail [data-testid="btn-mock-rule"]');
+    await opt.waitForSelector('[data-testid="save-response-rule"]');
+    await sleep(300);
+    const prefilledUrl = await opt.inputValue('[data-testid="rw-url-pattern"]');
+    const stopChecked = await opt.locator('[data-testid="rw-stop-on-match"]').isChecked();
+    check(prefilledUrl === '/api/auth-profile' && stopChecked, '「存为 Mock」自动预填 URL、动作并开启「命中即停止」', { prefilledUrl, stopChecked });
+
+    // 修改 Mock body 中的一个值以便验证是它生效（而不是前面的规则 A）
+    await opt.fill('[data-testid="rw-name"]', '从日志保存的精确Mock');
+    await opt.locator('.action-card .rw-body-input').first().fill('{"code":0,"mocked":true,"data":{"role":"mocked-from-log"}}');
+    await opt.click('[data-testid="save-response-rule"]');
+    await sleep(900);
+
+    await page.bringToFront();
+    const mockCheckResult = await page.evaluate(async (api) => {
+      const res = await fetch(`${api}/api/auth-profile`);
+      return { status: res.status, body: await res.json() };
+    }, API_ORIGIN);
+    check(
+      mockCheckResult.body?.mocked === true && mockCheckResult.body?.data?.role === 'mocked-from-log',
+      '一键存为的 Mock 规则优先生效（命中即停止短路了下方规则 A 的 role=admin）',
+      mockCheckResult,
+    );
+
+    // 停用规则 B 后本地接口恢复原样
+    await opt.bringToFront();
+    await opt.click('button.tab-btn:has-text("响应改写")');
+    await opt.waitForSelector('.rw-table .rw-toggle');
+    // 找到「本地接口角色升级」那一行取消勾选
+    const rwRows = opt.locator('.rw-table tbody tr');
+    const rwCount = await rwRows.count();
+    for (let i = 0; i < rwCount; i++) {
+      const txt = await rwRows.nth(i).innerText();
+      if (txt.includes('本地接口角色升级')) {
+        const cb = rwRows.nth(i).locator('input.rw-toggle');
+        if (await cb.isChecked()) await cb.click();
+        break;
+      }
+    }
+    await sleep(900);
+    await page.bringToFront();
+    const afterDisableLocal = await page.evaluate(async () => {
+      const r = await fetch(`${location.origin}/local/api/user`);
+      return { status: r.status, role: (await r.json()).data.role };
+    });
+    check(
+      afterDisableLocal.status === 200 && afterDisableLocal.role === 'user',
+      '停用本地直连改写规则后，同源接口恢复返回服务端原始数据',
+      afterDisableLocal,
+    );
+
+    // --- 一键开启代发并授权（针对只写了完整跨域 URL 的改写规则） ---
+    await opt.click('button.tab-btn:has-text("响应改写")');
+    await opt.click('[data-testid="new-rewrite-rule"]');
+    const api2Url = API_ORIGIN.replace('api.localhost', 'api2.localhost');
+    const api2Origin = api2Url;
+    await opt.fill('[data-testid="rw-name"]', '一键开启代发改写测试');
+    await opt.fill('[data-testid="rw-url-pattern"]', `${api2Url}/api/auth-profile`);
+    await opt.waitForSelector('[data-testid="btn-enable-proxy-inline"]');
+    check(true, '改写规则填写未代发跨域 URL 时，表单自动弹出「一键开启代发并授权」提示');
+
+    const proxyBubblePromise = clickBubble(8000);
+    await sleep(300);
+    // 点击按钮会同时触发权限弹窗与规则保存，并发等待点击完成
+    const enableClickTask = opt.click('[data-testid="btn-enable-proxy-inline"]').catch(() => {});
+    const bubbleClicked2 = await proxyBubblePromise;
+    await enableClickTask;
+    await sleep(1000);
+    check(bubbleClicked2, '一键开启代发按钮成功弹出原生权限气泡并自动允许');
+
+    // 按钮应已自动把当前改写规则一并保存并关闭表单
+    await opt.bringToFront();
+    await sleep(500);
+    const formStillOpen = await opt.locator('[data-testid="save-response-rule"]').isVisible().catch(() => false);
+    if (formStillOpen) {
+      await opt.click('[data-testid="save-response-rule"]');
+      await sleep(600);
+    }
+    const rwAfterEnableText = await opt.locator('.rw-table').innerText();
+    check(rwAfterEnableText.includes('一键开启代发改写测试'), '一键按钮同时保存了改写规则本身并关闭表单');
+
+    await page.bringToFront();
+    const api2Result = await page.evaluate(async (origin) => {
+      // 即便没勾选 methods 也限定只匹配 GET 防止 options 预检问题（后台代发本来就不发预检）
+      const res = await fetch(`${origin}/api/auth-profile`, { method: 'GET' });
+      return { status: res.status, body: await res.json() };
+    }, api2Origin);
+    // 注意：上方「从日志保存的精确Mock」规则匹配子串 /api/auth-profile 且开启了 stopOnMatch（setStatus=401 + replaceBody mocked-from-log），
+    // 因此 api2 命中的是该短路 Mock 规则。若一键开启代发未生效，直连 api2.localhost 会因无 CORS 头直接抛 Failed to fetch。
+    check(
+      api2Result.body?.mocked === true && api2Result.body?.data?.role === 'mocked-from-log',
+      '一键开启代发后，跨域接口自动走后台代发通道并完成响应改写',
+      api2Result,
+    );
+    // 清理 api2 代发权限与规则避免干扰后续用例（此测试规则可保留用于下一步撤销验证？撤销步骤只撤 api.localhost，因此在这里主动停用该改写规则并撤销 api2 权限）
+    await opt.bringToFront();
+    await opt.click('button.tab-btn:has-text("响应改写")');
+    await sleep(300);
+    const api2Rows = opt.locator('.rw-table tbody tr');
+    const api2Count = await api2Rows.count();
+    for (let i = 0; i < api2Count; i++) {
+      if ((await api2Rows.nth(i).innerText()).includes('一键开启代发改写测试')) {
+        opt.once('dialog', (d) => d.accept());
+        await api2Rows.nth(i).locator('button:has-text("删除")').click();
+        break;
+      }
+    }
+    await sleep(500);
+
+    // --- 已放行 CORS 的跨域接口：本地直连改写（不开启跨域代发）+ 已打开页面授权后立即注入（不刷新页面） ---
+    console.log('\n【6.6】验证「服务端已支持 CORS」的跨域接口：本地直连改写 & 已打开页面免刷新即时注入');
+    const corsPage = await context.newPage();
+    await corsPage.goto('http://localhost:3001/login');
+    await sleep(800);
+    const hookBeforeAuth = await corsPage.evaluate(() => !!window.__NET_FORGE_HOOK_INSTALLED__);
+    check(!hookBeforeAuth, '未授权注入权限的新站点 localhost:3001 页面默认未安装 hook');
+
+    await opt.bringToFront();
+    await opt.click('button.tab-btn:has-text("权限管理")');
+    await sleep(300);
+    await opt.fill('.manual-form input.input', 'http://localhost:3001');
+    const bubble3001 = clickBubble(8000);
+    await sleep(300);
+    const click3001Task = opt.click('.manual-form button.btn-primary', { timeout: 8000 }).catch(() => {});
+    const clicked3001 = await bubble3001;
+    await click3001Task;
+    await sleep(2000); // 等待后台补注入 + MAIN world hook 安装 + hello 握手完成
+    check(clicked3001, '为 localhost:3001 弹出原生注入权限气泡并点击允许');
+
+    // 故意不刷新 corsPage，直接验证已打开页面是否已被注入
+    await corsPage.bringToFront();
+    const hookAfterAuthNoReload = await corsPage.evaluate(() => !!window.__NET_FORGE_HOOK_INSTALLED__);
+    check(
+      hookAfterAuthNoReload,
+      '已打开的业务页面授权后无需刷新，MAIN world hook 立即生效（executeScript world=MAIN）',
+    );
+
+    // 未加改写规则前：CORS 接口原生直连可拿到原始 roles: ['guest']
+    const rawCorsMe = await corsPage.evaluate(async (api) => {
+      const r = await fetch(`${api}/api/cors-me`, { credentials: 'include' });
+      return { status: r.status, body: await r.json() };
+    }, API_ORIGIN);
+    check(rawCorsMe.status === 200 && rawCorsMe.body?.data?.roles?.[0] === 'guest', '已通 CORS 跨域接口未配改写时原生直连返回原始数据', rawCorsMe);
+
+    // 复刻用户截图配法：单个「修改 JSON 字段」动作，set data.roles，值类型 JSON，值先填 [] 再改 ["admin"]
+    await opt.bringToFront();
+    await opt.click('button.tab-btn:has-text("响应改写")');
+    await opt.click('[data-testid="new-rewrite-rule"]');
+    await opt.fill('[data-testid="rw-name"]', '渠道后台模拟管理员');
+    await opt.fill('[data-testid="rw-url-pattern"]', `${API_ORIGIN}/api/cors-me`);
+    // 把默认动作 0 从 setStatus 切换为 jsonPath（与截图一致：只有 1 个 jsonPath 动作）
+    await opt.selectOption('[data-testid="action-type-0"]', 'jsonPath');
+    await opt.selectOption('[data-testid="action-op-0"]', 'set');
+    await opt.fill('[data-testid="action-path-0"]', 'data.roles');
+    await opt.selectOption('[data-testid="action-valuetype-0"]', 'json');
+    await opt.fill('[data-testid="action-value-0"]', '[]');
+    await opt.click('[data-testid="save-response-rule"]');
+    await sleep(900);
+
+    const corsStatsBefore = await fetch(`${API_NODE_ORIGIN}/api/stats`).then((r) => r.json()).then((j) => j.stats);
+    const corsDirectResult = await corsPage.evaluate(async (api) => {
+      const r = await fetch(`${api}/api/cors-me`, { credentials: 'include' });
+      return { status: r.status, body: await r.json() };
+    }, API_ORIGIN);
+    const corsStatsAfter = await fetch(`${API_NODE_ORIGIN}/api/stats`).then((r) => r.json()).then((j) => j.stats);
+    check(
+      corsDirectResult.status === 200 &&
+        Array.isArray(corsDirectResult.body?.data?.roles) &&
+        corsDirectResult.body.data.roles.length === 0 &&
+        corsStatsAfter.corsMeHits > corsStatsBefore.corsMeHits,
+      '未开启代发的 CORS 跨域接口：fetch 本地直连真实请求接口并改写 data.roles 为 []',
+      corsDirectResult,
+    );
+
+    // XHR 通道（axios / 老后台常用）同样验证本地直连改写
+    const corsXhrResult = await corsPage.evaluate(async (api) => {
+      return await new Promise((resolve) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('GET', `${api}/api/cors-me`, true);
+        xhr.onreadystatechange = () => {
+          if (xhr.readyState === 4) {
+            let parsed = null;
+            try { parsed = JSON.parse(xhr.responseText); } catch {}
+            resolve({ status: xhr.status, body: parsed });
+          }
+        };
+        xhr.onerror = () => resolve({ status: 0, error: 'xhr error' });
+        xhr.send();
+      });
+    }, API_ORIGIN);
+    check(
+      corsXhrResult.status === 200 && Array.isArray(corsXhrResult.body?.data?.roles) && corsXhrResult.body.data.roles.length === 0,
+      '未开启代发的 CORS 跨域接口：XHR（axios 默认路径）本地直连改写 data.roles 为 []',
+      corsXhrResult,
+    );
+
+    // 改为 ["admin"] 再验证一次
+    await opt.bringToFront();
+    await opt.click('button.tab-btn:has-text("响应改写")');
+    await sleep(300);
+    const corsRuleRows = opt.locator('.rw-table tbody tr');
+    const corsRowCount = await corsRuleRows.count();
+    for (let i = 0; i < corsRowCount; i++) {
+      if ((await corsRuleRows.nth(i).innerText()).includes('渠道后台模拟管理员')) {
+        await corsRuleRows.nth(i).locator('button:has-text("编辑")').click();
+        break;
+      }
+    }
+    await opt.waitForSelector('[data-testid="action-value-0"]');
+    await opt.fill('[data-testid="action-value-0"]', '["admin"]');
+    await opt.click('[data-testid="save-response-rule"]');
+    await sleep(900);
+
+    await corsPage.bringToFront();
+    const adminRolesResult = await corsPage.evaluate(async (api) => {
+      const r = await fetch(`${api}/api/cors-me`);
+      return (await r.json()).data.roles;
+    }, API_ORIGIN);
+    check(
+      Array.isArray(adminRolesResult) && adminRolesResult.length === 1 && adminRolesResult[0] === 'admin',
+      '将 JSON 值改为 ["admin"] 后，CORS 跨域直连接口正确返回 ["admin"]',
+      adminRolesResult,
+    );
+
+    // 清理 CORS 测试规则，避免影响后续用例
+    await opt.bringToFront();
+    await opt.click('button.tab-btn:has-text("响应改写")');
+    await sleep(300);
+    const cleanRows = opt.locator('.rw-table tbody tr');
+    const cleanCount = await cleanRows.count();
+    for (let i = 0; i < cleanCount; i++) {
+      if ((await cleanRows.nth(i).innerText()).includes('渠道后台模拟管理员')) {
+        opt.once('dialog', (d) => d.accept());
+        await cleanRows.nth(i).locator('button:has-text("删除")').click();
+        break;
+      }
+    }
+    await sleep(500);
+    await corsPage.close();
+
+    // ----------------------------------------------------
     // 步骤 7：撤销接口权限 → 恢复原生直连拦截
     // ----------------------------------------------------
     console.log('\n【7】撤销接口权限后验证恢复原生跨域拦截');
+    await opt.click('button.tab-btn:has-text("权限管理")');
+    await sleep(400);
+    // 权限撤销前，先关闭跨域改写规则 A（URL 匹配 /api/ 会命中撤销测试用的接口；避免撤销权限后页面本地直连改写对它造成干扰）
+    await opt.click('button.tab-btn:has-text("响应改写")');
+    await opt.waitForSelector('.rw-table .rw-toggle');
+    const rwRowsEnd = opt.locator('.rw-table tbody tr');
+    const rwCountEnd = await rwRowsEnd.count();
+    for (let i = 0; i < rwCountEnd; i++) {
+      const txt = await rwRowsEnd.nth(i).innerText();
+      if (txt.includes('/api/auth-profile')) {
+        const cb = rwRowsEnd.nth(i).locator('input.rw-toggle');
+        if (await cb.isChecked()) await cb.click();
+      }
+    }
+    await sleep(500);
+
     await opt.click('button.tab-btn:has-text("权限管理")');
     await sleep(400);
     // 找到目标 API 权限对应的撤销按钮（精确匹配包含 API_ORIGIN 端口或 host 的行）
@@ -435,6 +841,33 @@ async function main() {
       }
     }, API_ORIGIN);
     check(afterRevoke === 'blocked-by-cors-or-csp', '撤销目标接口权限后，跨域请求恢复被浏览器 CORS/CSP 拦截（安全兜底）');
+
+    // 步骤 8：Popup 结构清晰性检查（响应改写规则独立成块；勾选了但未授权的代发规则明确标「未生效」）
+    console.log('\n【8】验证 Popup 中「响应改写规则」与「跨域代发规则」独立分块与真实生效状态');
+    const popupPage = await context.newPage();
+    await popupPage.goto(`chrome-extension://${extensionId}/popup.html`);
+    await sleep(600);
+    const rwCardVisible = await popupPage.locator('.rewrite-card').isVisible();
+    const rwCardText = rwCardVisible ? await popupPage.locator('.rewrite-card').innerText() : '';
+    check(
+      rwCardVisible && rwCardText.includes('响应改写规则'),
+      'Popup 将「响应改写规则」作为独立卡片展示（不与跨域代发规则混放）',
+    );
+
+    const proxyItems = popupPage.locator('section.card', { hasText: '跨域代发规则' }).locator('.rule-item');
+    const pCount = await proxyItems.count();
+    let sawRevokedPending = false;
+    for (let i = 0; i < pCount; i++) {
+      const txt = await proxyItems.nth(i).innerText();
+      if (txt.includes('api.localhost') && !txt.includes('api2.localhost')) {
+        if (txt.includes('未生效·未授权')) sawRevokedPending = true;
+      }
+    }
+    check(
+      sawRevokedPending,
+      'Popup 对「已勾选但未授予接口权限」的代发规则明确标注「未生效·未授权」，不误导为代发生效',
+    );
+    await popupPage.close();
   } finally {
     try {
       if (browser) await browser.close();

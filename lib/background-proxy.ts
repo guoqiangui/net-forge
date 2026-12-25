@@ -4,14 +4,15 @@ import type {
   ProxyLogEntry,
   ProxyRequestPayload,
   ProxyResponsePayload,
+  ResponseRule,
 } from './types';
 import { findMatchingRule, getUrlOrigin, urlToOriginPattern } from './rules';
 import { buildFetchHeaders, filterResponseHeaders } from './headers';
-import { bodyPayloadToBytes, bytesToBodyPayload, decodeText } from './codec';
+import { bodyPayloadToBytes, bytesToBodyPayload, previewBodyText } from './codec';
 import { ensurePageOriginRule } from './dnr-origin';
+import { applyResponseRewrite, type ResponseSnapshot, type RewriteResult } from './response-rewriter';
 
 const MAX_LOGS = 200;
-const PREVIEW_BYTES = 64 * 1024;
 
 /** 正在执行的后台请求，用于支持取消 */
 const inflight = new Map<string, AbortController>();
@@ -41,6 +42,7 @@ async function loadLogs(): Promise<ProxyLogEntry[]> {
 async function pushLog(entry: ProxyLogEntry): Promise<void> {
   if (pauseLogging) return;
   const logs = await loadLogs();
+  if (logs.some((l) => l.id === entry.id)) return;
   logs.unshift(entry);
   if (logs.length > MAX_LOGS) logs.length = MAX_LOGS;
   try {
@@ -48,27 +50,18 @@ async function pushLog(entry: ProxyLogEntry): Promise<void> {
   } catch {
     // storage.session 不可用时保留内存日志
   }
-  try {
-    await browser.runtime.sendMessage({ type: 'nf:log-added', entry });
-  } catch {
-    // 没有页面监听时忽略
-  }
+}
+
+/** 记录由页面本地直连产生的改写日志（通过 bridge 上报） */
+export async function recordExternalLog(entry: ProxyLogEntry): Promise<void> {
+  if (!entry || !entry.id || !entry.url) return;
+  await pushLog(entry);
 }
 
 export async function clearLogs(): Promise<void> {
   logCache = [];
   logCacheLoaded = true;
   await browser.storage.session.set({ logs: [] });
-}
-
-function previewBodyText(bytes: Uint8Array | undefined, contentType?: string): string {
-  if (!bytes || bytes.byteLength === 0) return '';
-  const isBinary = contentType && !/json|text|xml|javascript|x-www-form-urlencoded|svg|csv/i.test(contentType);
-  if (isBinary && !contentType?.includes('octet-stream')) {
-    // 仍尝试解码，若非 UTF-8 乱码严重则由前端按文本长度判断
-  }
-  const { text, truncated } = decodeText(bytes, PREVIEW_BYTES);
-  return truncated ? `${text}\n…(已截断预览，完整大小 ${bytes.byteLength} 字节)` : text;
 }
 
 export function abortRequest(id: string): void {
@@ -82,6 +75,7 @@ export function abortRequest(id: string): void {
 export interface ProxyContext {
   globalEnabled: boolean;
   rules: CorsRule[];
+  responseRules: ResponseRule[];
   /** 当前请求对应的 Port 所在 tab 的 URL（作为来源页信息补充） */
   tabUrl?: string;
 }
@@ -137,7 +131,6 @@ export async function executeProxyRequest(
   // 4. 后台发起 fetch（host_permissions 免 CORS、免预检、不受页面 CSP / Mixed Content 限制）
   const controller = new AbortController();
   inflight.set(id, controller);
-  let timer: ReturnType<typeof setTimeout> | undefined;
 
   try {
     const fetchInit: RequestInit = {
@@ -148,30 +141,58 @@ export async function executeProxyRequest(
       redirect: 'follow',
     };
     if (reqBodyBytes && reqBodyBytes.byteLength > 0) {
-      // Uint8Array 作为 BodyInit 传入（拷一份独立 ArrayBuffer）
       fetchInit.body = reqBodyBytes.slice().buffer as ArrayBuffer;
     }
 
     const response = await fetch(payload.url, fetchInit);
     const arrayBuffer = await response.arrayBuffer();
-    const resBytes = new Uint8Array(arrayBuffer);
+    const origSnap: ResponseSnapshot = {
+      status: response.status,
+      statusText: response.statusText,
+      headers: filterResponseHeaders(response.headers),
+      body: new Uint8Array(arrayBuffer),
+    };
+
+    // 响应改写（纯函数，命中启用的改写规则才改动）
+    const rw: RewriteResult = ctx.responseRules?.length
+      ? applyResponseRewrite(origSnap, ctx.responseRules, method, payload.url)
+      : { response: origSnap, modified: false, appliedRules: [], warnings: [] };
+
+    const finalSnap = rw.response;
     const elapsedMs = Date.now() - startedAt;
-    const resHeaders = filterResponseHeaders(response.headers);
-    const contentType = response.headers.get('content-type') ?? undefined;
+    const isOk = finalSnap.status >= 200 && finalSnap.status < 300;
 
     const res: ProxyResponsePayload = {
       handled: true,
-      ok: response.ok,
-      status: response.status,
-      statusText: response.statusText,
-      headers: resHeaders,
-      body: bytesToBodyPayload(resBytes),
+      ok: isOk,
+      status: finalSnap.status,
+      statusText: finalSnap.statusText,
+      headers: finalSnap.headers,
+      body: bytesToBodyPayload(finalSnap.body),
       elapsedMs,
       ruleId: rule.id,
       ruleName: rule.name,
+      modified: rw.modified,
+      rewriteRules: rw.appliedRules.length ? rw.appliedRules.map((r) => r.name) : undefined,
+      rewriteWarnings: rw.warnings.length ? rw.warnings : undefined,
     };
 
-    void pushLog(buildLogEntry(id, payload, pageUrl, method, startedAt, res, true, reqHeaders, resBytes, contentType));
+    void pushLog(
+      buildLogEntry(
+        id,
+        payload,
+        pageUrl,
+        method,
+        startedAt,
+        res,
+        true,
+        reqHeaders,
+        origSnap.body,
+        origSnap.headers.find(([k]) => k.toLowerCase() === 'content-type')?.[1],
+        rw,
+        origSnap,
+      ),
+    );
     return res;
   } catch (err) {
     const elapsedMs = Date.now() - startedAt;
@@ -189,7 +210,6 @@ export async function executeProxyRequest(
     void pushLog(buildLogEntry(id, payload, pageUrl, method, startedAt, res, true, reqHeaders));
     return res;
   } finally {
-    if (timer) clearTimeout(timer);
     inflight.delete(id);
   }
 }
@@ -203,11 +223,16 @@ function buildLogEntry(
   res: ProxyResponsePayload,
   handled: boolean,
   reqHeaders?: Array<[string, string]>,
-  resBytes?: Uint8Array,
-  contentType?: string,
+  origResBytes?: Uint8Array,
+  origContentType?: string,
+  rw?: RewriteResult,
+  origSnap?: ResponseSnapshot,
 ): ProxyLogEntry {
   const reqBodyBytes = method === 'GET' || method === 'HEAD' ? undefined : bodyPayloadToBytes(payload.body);
-  return {
+  const finalBytes = res.body?.kind === 'bytes' ? bodyPayloadToBytes(res.body) : new Uint8Array(0);
+  const finalCt = res.headers?.find(([k]) => k.toLowerCase() === 'content-type')?.[1];
+
+  const entry: ProxyLogEntry = {
     id,
     time: Date.now(),
     method,
@@ -225,8 +250,20 @@ function buildLogEntry(
     reqHeaders,
     resHeaders: res.headers,
     reqBodyPreview: previewBodyText(reqBodyBytes),
-    resBodyPreview: previewBodyText(resBytes, contentType),
+    resBodyPreview: previewBodyText(finalBytes, finalCt),
     reqBytes: reqBodyBytes?.byteLength ?? 0,
-    resBytes: resBytes?.byteLength ?? 0,
+    resBytes: finalBytes?.byteLength ?? 0,
+    channel: 'proxy',
+    modified: !!rw?.modified,
+    rewriteRules: rw?.appliedRules.length ? rw.appliedRules.map((r) => r.name) : undefined,
+    rewriteWarnings: rw?.warnings.length ? rw.warnings : undefined,
   };
+
+  if (rw?.modified && origSnap) {
+    entry.originalStatus = origSnap.status;
+    entry.originalStatusText = origSnap.statusText;
+    entry.originalResHeaders = origSnap.headers;
+    entry.originalResBodyPreview = previewBodyText(origResBytes, origContentType);
+  }
+  return entry;
 }

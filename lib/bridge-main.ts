@@ -1,9 +1,19 @@
-import { MSG_NS, type ProxyRequestPayload, type ProxyResponsePayload, type WindowEnvelope } from './types';
-import { base64ToBytes, bytesToBase64 } from './codec';
+import {
+  MSG_NS,
+  type ProxyLogEntry,
+  type ProxyRequestPayload,
+  type ProxyResponsePayload,
+  type ResponseRule,
+  type WindowEnvelope,
+} from './types';
+import { base64ToBytes, bytesToBase64, previewBodyText } from './codec';
 import { getUrlOrigin } from './rules';
+import { buildFetchHeaders, filterResponseHeaders } from './headers';
+import { applyResponseRewrite, findMatchingResponseRules, type ResponseSnapshot } from './response-rewriter';
 
 const HOOK_FLAG = '__NET_FORGE_HOOK_INSTALLED__';
 const ACK_TIMEOUT_MS = 2000;
+const NULL_BODY_STATUSES = new Set([101, 204, 205, 304]);
 
 interface PendingCall {
   ackTimer: ReturnType<typeof setTimeout>;
@@ -20,6 +30,7 @@ interface XhrMeta {
   ownsProps: boolean;
   done: boolean;
   proxyCallId?: string;
+  localController?: AbortController;
   timeoutTimer?: ReturnType<typeof setTimeout>;
   proxyState?: {
     readyState: number;
@@ -44,6 +55,7 @@ export function installPageProxyHook(): void {
   const nativeAbort = NativeXHR.prototype.abort;
 
   let coarseOrigins = new Set<string>();
+  let responseRules: ResponseRule[] = [];
   const pending = new Map<string, PendingCall>();
   const xhrMetaMap = new WeakMap<XMLHttpRequest, XhrMeta>();
 
@@ -62,6 +74,11 @@ export function installPageProxyHook(): void {
     return !!origin && coarseOrigins.has(origin);
   }
 
+  function hasRewriteRules(method: string, url: string): boolean {
+    if (responseRules.length === 0) return false;
+    return findMatchingResponseRules(responseRules, method, url).length > 0;
+  }
+
   window.addEventListener('message', (event) => {
     if (event.source !== window) return;
     const data = event.data as WindowEnvelope | null;
@@ -69,6 +86,13 @@ export function installPageProxyHook(): void {
 
     if (data.type === 'target-origins') {
       coarseOrigins = new Set(data.origins);
+      return;
+    }
+    if (data.type === 'rewrite-rules') {
+      const list = Array.isArray(data.rules) ? data.rules : [];
+      responseRules = list.filter(
+        (r) => r && typeof r === 'object' && typeof r.urlPattern === 'string' && Array.isArray(r.actions),
+      );
       return;
     }
 
@@ -186,40 +210,136 @@ export function installPageProxyHook(): void {
     return { bytes: undefined, extraHeaders };
   }
 
-  function buildResponse(res: ProxyResponsePayload): Response {
-    const bytes = res.body?.kind === 'bytes' ? base64ToBytes(res.body.base64) : undefined;
-    const status = res.status ?? 200;
-    const nullBodyStatuses = new Set([101, 204, 205, 304]);
+  function snapshotToResponse(snap: ResponseSnapshot): Response {
+    const status = snap.status >= 200 && snap.status <= 599 ? snap.status : 502;
     const bodyInit: BodyInit | null =
-      nullBodyStatuses.has(status) || !bytes
+      NULL_BODY_STATUSES.has(status) || !snap.body || snap.body.byteLength === 0
         ? null
-        : (bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer);
-    return new Response(bodyInit, {
-      status,
+        : (snap.body.buffer.slice(snap.body.byteOffset, snap.body.byteOffset + snap.body.byteLength) as ArrayBuffer);
+    try {
+      return new Response(bodyInit, {
+        status,
+        statusText: status === snap.status ? snap.statusText : '',
+        headers: snap.headers,
+      });
+    } catch {
+      // 个别非法响应头名导致 Headers 构造失败时过滤掉非法头再构造
+      const cleanHeaders = snap.headers.filter(([k]) => /^[!#$%&'*+.^_`|~0-9a-zA-Z-]+$/.test(k));
+      try {
+        return new Response(bodyInit, { status, headers: cleanHeaders });
+      } catch {
+        return new Response(bodyInit, { status });
+      }
+    }
+  }
+
+  function buildResponseFromProxy(res: ProxyResponsePayload): Response {
+    const bytes = res.body?.kind === 'bytes' ? base64ToBytes(res.body.base64) : new Uint8Array(0);
+    return snapshotToResponse({
+      status: res.status ?? 200,
       statusText: res.statusText ?? '',
       headers: res.headers ?? [],
+      body: bytes,
     });
+  }
+
+  function reportLocalLog(entry: Omit<ProxyLogEntry, 'id' | 'time'>): void {
+    try {
+      postToExt({
+        ns: MSG_NS,
+        dir: 'page-to-ext',
+        type: 'local-log',
+        entry: { ...entry, id: newId(), time: Date.now() },
+      });
+    } catch {
+      // 日志上报失败不影响业务
+    }
+  }
+
+  /**
+   * 本地直连 fetch：页面原生发出请求（保留原始 Cookie/headers/时序），拿到响应后本地纯函数改写
+   * 注意：nativeFetch 抛出的网络/CORS 错误直接向上抛给业务，绝不重复重发请求。
+   */
+  async function fetchDirectMaybeRewrite(
+    input: RequestInfo | URL,
+    init: RequestInit | undefined,
+    absoluteUrl: string,
+    method: string,
+  ): Promise<Response> {
+    if (!hasRewriteRules(method, absoluteUrl)) {
+      return nativeFetch(input, init);
+    }
+
+    const startedAt = Date.now();
+    const rawRes = await nativeFetch(input, init);
+    const arrayBuffer = await rawRes.arrayBuffer();
+    const origSnap: ResponseSnapshot = {
+      status: rawRes.status,
+      statusText: rawRes.statusText,
+      headers: filterResponseHeaders(rawRes.headers),
+      body: new Uint8Array(arrayBuffer),
+    };
+
+    let rw: ReturnType<typeof applyResponseRewrite>;
+    try {
+      rw = applyResponseRewrite(origSnap, responseRules, method, absoluteUrl);
+    } catch (e) {
+      console.warn('[net-forge] 本地直连响应改写异常，已保留原始响应返回:', e);
+      rw = { response: origSnap, modified: false, appliedRules: [], warnings: [String(e)] };
+    }
+    const origCt = origSnap.headers.find(([k]) => k.toLowerCase() === 'content-type')?.[1];
+    const finalCt = rw.response.headers.find(([k]) => k.toLowerCase() === 'content-type')?.[1];
+    const finalStatus = rw.response.status;
+
+    reportLocalLog({
+      method,
+      url: absoluteUrl,
+      pageUrl: window.location.href,
+      handled: true,
+      ok: finalStatus >= 200 && finalStatus < 300,
+      status: finalStatus,
+      statusText: rw.response.statusText,
+      elapsedMs: Date.now() - startedAt,
+      resHeaders: rw.response.headers,
+      resBodyPreview: previewBodyText(rw.response.body, finalCt),
+      resBytes: rw.response.body.byteLength,
+      channel: 'direct',
+      modified: rw.modified,
+      rewriteRules: rw.appliedRules.length ? rw.appliedRules.map((r) => r.name) : undefined,
+      rewriteWarnings: rw.warnings.length ? rw.warnings : undefined,
+      originalStatus: rw.modified ? origSnap.status : undefined,
+      originalStatusText: rw.modified ? origSnap.statusText : undefined,
+      originalResHeaders: rw.modified ? origSnap.headers : undefined,
+      originalResBodyPreview: rw.modified ? previewBodyText(origSnap.body, origCt) : undefined,
+      reason: rw.modified ? undefined : '本地直连未改动响应',
+    });
+
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    if (signal?.aborted) {
+      throw new DOMException('The user aborted a request.', 'AbortError');
+    }
+    return snapshotToResponse(rw.response);
   }
 
   // =========================================================================
   // 1. Hook fetch
   // =========================================================================
   window.fetch = async function (input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
-    let rawUrl = '';
+    let absoluteUrl = '';
     try {
-      if (typeof input === 'string') rawUrl = input;
-      else if (input instanceof URL) rawUrl = input.href;
-      else rawUrl = input.url;
-      const absoluteUrl = new URL(rawUrl, window.location.href).href;
-      if (!isCandidate(absoluteUrl)) {
-        return nativeFetch(input, init);
-      }
-      rawUrl = absoluteUrl;
+      if (typeof input === 'string') absoluteUrl = input;
+      else if (input instanceof URL) absoluteUrl = input.href;
+      else absoluteUrl = input.url;
+      absoluteUrl = new URL(absoluteUrl, window.location.href).href;
     } catch {
       return nativeFetch(input, init);
     }
 
     const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+
+    if (!isCandidate(absoluteUrl)) {
+      return fetchDirectMaybeRewrite(input, init, absoluteUrl, method);
+    }
 
     const headerMap = new Map<string, string>();
     if (input instanceof Request) {
@@ -229,10 +349,11 @@ export function installPageProxyHook(): void {
       new Headers(init.headers).forEach((v, k) => headerMap.set(k.toLowerCase(), v));
     }
 
-    let bodySource: unknown = init?.body;
-    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined) ?? undefined;
 
+    let payload: ProxyRequestPayload;
     try {
+      let bodySource: unknown = init?.body;
       if (bodySource === undefined && input instanceof Request && method !== 'GET' && method !== 'HEAD') {
         bodySource = await input.clone().arrayBuffer();
       }
@@ -241,8 +362,8 @@ export function installPageProxyHook(): void {
         headerMap.set(k.toLowerCase(), v);
       }
 
-      const payload: ProxyRequestPayload = {
-        url: rawUrl,
+      payload = {
+        url: absoluteUrl,
         method,
         headers: Array.from(headerMap.entries()),
         body:
@@ -253,23 +374,23 @@ export function installPageProxyHook(): void {
         pageOrigin: window.location.origin,
         pageUrl: window.location.href,
       };
-
-      const res = await sendProxyRequest(payload, signal ?? undefined);
-      if (signal?.aborted || res.reason === 'aborted') {
-        throw new DOMException('The user aborted a request.', 'AbortError');
-      }
-      if (!res.handled) {
-        return nativeFetch(input, init);
-      }
-      if (res.status === undefined && res.error) {
-        throw new TypeError(res.error || 'Failed to fetch');
-      }
-      return buildResponse(res);
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') throw err;
-      if (err instanceof TypeError && err.message === 'Failed to fetch') throw err;
-      return nativeFetch(input, init);
+    } catch {
+      // 请求参数序列化失败时尚未发出任何网络请求，安全回退
+      return fetchDirectMaybeRewrite(input, init, absoluteUrl, method);
     }
+
+    const res = await sendProxyRequest(payload, signal);
+    if (signal?.aborted || res.reason === 'aborted') {
+      throw new DOMException('The user aborted a request.', 'AbortError');
+    }
+    if (!res.handled) {
+      // 代理未接管：若命中改写规则则在本地直连改写，否则原样直连
+      return fetchDirectMaybeRewrite(input, init, absoluteUrl, method);
+    }
+    if (res.status === undefined && res.error) {
+      throw new TypeError(res.error || 'Failed to fetch');
+    }
+    return buildResponseFromProxy(res);
   };
 
   // =========================================================================
@@ -289,6 +410,14 @@ export function installPageProxyHook(): void {
     }
   }
 
+  function fireProgressEvent(xhr: XMLHttpRequest, type: 'progress' | 'load', loaded: number, total: number) {
+    try {
+      xhr.dispatchEvent(new ProgressEvent(type, { lengthComputable: true, loaded, total }));
+    } catch {
+      fireXhrEvent(xhr, type, true);
+    }
+  }
+
   function clearXhrTimer(meta: XhrMeta) {
     if (meta.timeoutTimer !== undefined) {
       clearTimeout(meta.timeoutTimer);
@@ -299,8 +428,86 @@ export function installPageProxyHook(): void {
   function transitionState(xhr: XMLHttpRequest, meta: XhrMeta, next: number) {
     if (!meta.proxyState) return;
     meta.proxyState.readyState = next;
-    // 每次状态迁移严格只派发一次 readystatechange（dispatchEvent 同时会调用 xhr.onreadystatechange 属性回调）
     fireXhrEvent(xhr, 'readystatechange');
+  }
+
+  function initProxyModeState(xhr: XMLHttpRequest, meta: XhrMeta) {
+    meta.usingProxy = true;
+    meta.done = false;
+    meta.proxyState = {
+      readyState: 1,
+      status: 0,
+      statusText: '',
+      response: '',
+      responseText: '',
+      headers: [],
+    };
+    defineProxyXhrProps(xhr, meta);
+  }
+
+  function deliverXhrSnapshot(xhr: XMLHttpRequest, meta: XhrMeta, snap: ResponseSnapshot) {
+    if (meta.done) return;
+    clearXhrTimer(meta);
+    meta.localController = undefined;
+
+    const bytes = snap.body ?? new Uint8Array(0);
+    const headers = snap.headers ?? [];
+    const ct = headers.find(([k]) => k.toLowerCase() === 'content-type')?.[1];
+
+    if (meta.proxyState) {
+      meta.proxyState.status = snap.status;
+      meta.proxyState.statusText = snap.statusText;
+      meta.proxyState.headers = headers;
+    }
+    transitionState(xhr, meta, 2);
+    transitionState(xhr, meta, 3);
+    fireProgressEvent(xhr, 'progress', bytes.byteLength, bytes.byteLength);
+
+    const decoded = decodeXhrBody(xhr, bytes, ct);
+    if (meta.proxyState) {
+      meta.proxyState.response = decoded.response;
+      meta.proxyState.responseText = decoded.responseText;
+    }
+    meta.done = true;
+    meta.usingProxy = false;
+
+    // 先进入 readyState = 4 并触发一次 readystatechange，兼容老版 axios 依赖 readyState === 4
+    transitionState(xhr, meta, 4);
+    fireProgressEvent(xhr, 'load', bytes.byteLength, bytes.byteLength);
+    fireXhrEvent(xhr, 'loadend');
+  }
+
+  function deliverXhrError(xhr: XMLHttpRequest, meta: XhrMeta) {
+    if (meta.done) return;
+    clearXhrTimer(meta);
+    meta.localController = undefined;
+    meta.done = true;
+    meta.usingProxy = false;
+    if (meta.proxyState) meta.proxyState.status = 0;
+    transitionState(xhr, meta, 4);
+    fireXhrEvent(xhr, 'error');
+    fireXhrEvent(xhr, 'loadend');
+  }
+
+  function startXhrTimeoutTimer(xhr: XMLHttpRequest, meta: XhrMeta) {
+    clearXhrTimer(meta);
+    const timeoutMs = Number(xhr.timeout) || 0;
+    if (timeoutMs <= 0) return;
+    meta.timeoutTimer = setTimeout(() => {
+      if (meta.done || !meta.usingProxy) return;
+      meta.done = true;
+      clearXhrTimer(meta);
+      meta.localController?.abort();
+      meta.localController = undefined;
+      if (meta.proxyCallId) {
+        postToExt({ ns: MSG_NS, dir: 'page-to-ext', type: 'abort', id: meta.proxyCallId });
+      }
+      transitionState(xhr, meta, 4);
+      if (meta.proxyState) meta.proxyState.status = 0;
+      meta.usingProxy = false;
+      fireXhrEvent(xhr, 'timeout');
+      fireXhrEvent(xhr, 'loadend', true);
+    }, timeoutMs);
   }
 
   function defineProxyXhrProps(xhr: XMLHttpRequest, meta: XhrMeta) {
@@ -421,6 +628,82 @@ export function installPageProxyHook(): void {
     }
   }
 
+  function runLocalDirectXhr(xhr: XMLHttpRequest, meta: XhrMeta, reqHeaders: Array<[string, string]>, reqBody: Uint8Array | undefined) {
+    meta.localController = new AbortController();
+    const controller = meta.localController;
+    const startedAt = Date.now();
+
+    startXhrTimeoutTimer(xhr, meta);
+
+    (async () => {
+      try {
+        const bodyInit: BodyInit | undefined =
+          reqBody && reqBody.byteLength > 0
+            ? (reqBody.buffer.slice(reqBody.byteOffset, reqBody.byteOffset + reqBody.byteLength) as ArrayBuffer)
+            : undefined;
+
+        // credentials 严格对齐原生 XHR：withCredentials=true -> include，否则 same-origin
+        const rawRes = await nativeFetch(meta.url, {
+          method: meta.method,
+          headers: reqHeaders,
+          body: bodyInit,
+          credentials: xhr.withCredentials ? 'include' : 'same-origin',
+          redirect: 'follow',
+          signal: controller.signal,
+        });
+        const ab = await rawRes.arrayBuffer();
+        const origSnap: ResponseSnapshot = {
+          status: rawRes.status,
+          statusText: rawRes.statusText,
+          headers: filterResponseHeaders(rawRes.headers),
+          body: new Uint8Array(ab),
+        };
+
+        if (meta.done || !meta.usingProxy) return;
+
+        const rw = applyResponseRewrite(origSnap, responseRules, meta.method, meta.url);
+        const origCt = origSnap.headers.find(([k]) => k.toLowerCase() === 'content-type')?.[1];
+        const finalCt = rw.response.headers.find(([k]) => k.toLowerCase() === 'content-type')?.[1];
+        const finalStatus = rw.response.status;
+
+        deliverXhrSnapshot(xhr, meta, rw.response);
+
+        reportLocalLog({
+          method: meta.method,
+          url: meta.url,
+          pageUrl: window.location.href,
+          handled: true,
+          ok: finalStatus >= 200 && finalStatus < 300,
+          status: finalStatus,
+          statusText: rw.response.statusText,
+          elapsedMs: Date.now() - startedAt,
+          reqHeaders,
+          resHeaders: rw.response.headers,
+          resBodyPreview: previewBodyText(rw.response.body, finalCt),
+          reqBytes: reqBody?.byteLength ?? 0,
+          resBytes: rw.response.body.byteLength,
+          channel: 'direct',
+          modified: rw.modified,
+          rewriteRules: rw.appliedRules.length ? rw.appliedRules.map((r) => r.name) : undefined,
+          rewriteWarnings: rw.warnings.length ? rw.warnings : undefined,
+          originalStatus: rw.modified ? origSnap.status : undefined,
+          originalStatusText: rw.modified ? origSnap.statusText : undefined,
+          originalResHeaders: rw.modified ? origSnap.headers : undefined,
+          originalResBodyPreview: rw.modified ? previewBodyText(origSnap.body, origCt) : undefined,
+        });
+      } catch (err) {
+        if (meta.done) return;
+        const aborted = controller.signal.aborted || (err instanceof DOMException && err.name === 'AbortError');
+        if (aborted) {
+          deliverXhrError(xhr, meta);
+        } else {
+          // 本地直连网络失败 / CORS 拦截：与原生 XHR 行为一致抛 error 事件（status 0）
+          deliverXhrError(xhr, meta);
+        }
+      }
+    })();
+  }
+
   NativeXHR.prototype.open = function (
     this: XMLHttpRequest,
     method: string,
@@ -436,7 +719,6 @@ export function installPageProxyHook(): void {
       absoluteUrl = String(url);
     }
 
-    // 清理上一次请求残留的实例属性覆盖
     clearProxyXhrProps(this, xhrMetaMap.get(this));
 
     const meta: XhrMeta = {
@@ -477,41 +759,52 @@ export function installPageProxyHook(): void {
 
   NativeXHR.prototype.send = function (this: XMLHttpRequest, body?: Document | XMLHttpRequestBodyInit | null) {
     const meta = xhrMetaMap.get(this);
-    if (!meta || !isCandidate(meta.url)) {
+    if (!meta) {
       nativeSend.call(this, body ?? null);
       return;
     }
+
+    const proxyCandidate = isCandidate(meta.url);
+    const rewriteCandidate = hasRewriteRules(meta.method, meta.url);
+
+    // 既不命中代发也不命中改写：完全原生（保留原生上传进度等一切特性）
+    if (!proxyCandidate && !rewriteCandidate) {
+      nativeSend.call(this, body ?? null);
+      return;
+    }
+
     meta.originalBody = body ?? null;
-    meta.usingProxy = true;
-    meta.done = false;
+
+    if (!proxyCandidate) {
+      // 纯本地直连改写模式
+      initProxyModeState(this, meta);
+      const xhr = this;
+      (async () => {
+        try {
+          const merged = mergeXhrHeaders(meta.headers, body ?? undefined);
+          const { bytes, extraHeaders } = await serializeBody(body, meta.method, merged);
+          const headerMap = new Map<string, string>();
+          for (const [k, v] of merged) headerMap.set(k.toLowerCase(), v);
+          for (const [k, v] of extraHeaders) headerMap.set(k.toLowerCase(), v);
+          const reqHeaders = buildFetchHeaders(Array.from(headerMap.entries()));
+          if (meta.done || !meta.usingProxy) return;
+          runLocalDirectXhr(xhr, meta, reqHeaders, bytes);
+        } catch {
+          if (!meta.done) {
+            fallbackToNativeXhr(xhr, meta);
+          }
+        }
+      })();
+      return;
+    }
+
+    // 后台代发模式（附带改写能力由后台执行；若后台未接管且命中本地改写则转本地直连）
+    initProxyModeState(this, meta);
     meta.proxyCallId = newId();
-    meta.proxyState = {
-      readyState: 1,
-      status: 0,
-      statusText: '',
-      response: '',
-      responseText: '',
-      headers: [],
-    };
-    defineProxyXhrProps(this, meta);
 
     const xhr = this;
     const callId = meta.proxyCallId;
-    const timeoutMs = Number(this.timeout) || 0;
-
-    if (timeoutMs > 0) {
-      meta.timeoutTimer = setTimeout(() => {
-        if (meta.done || !meta.usingProxy) return;
-        meta.done = true;
-        clearXhrTimer(meta);
-        postToExt({ ns: MSG_NS, dir: 'page-to-ext', type: 'abort', id: callId });
-        transitionState(xhr, meta, 4);
-        // 超时后按规范将 status 置 0
-        if (meta.proxyState) meta.proxyState.status = 0;
-        fireXhrEvent(xhr, 'timeout');
-        fireXhrEvent(xhr, 'loadend', true);
-      }, timeoutMs);
-    }
+    startXhrTimeoutTimer(xhr, meta);
 
     (async () => {
       let payload: ProxyRequestPayload;
@@ -546,6 +839,20 @@ export function installPageProxyHook(): void {
       clearXhrTimer(meta);
 
       if (!res.handled) {
+        if (rewriteCandidate) {
+          // 后台未接管（例如无代发权限），转本地直连改写尝试（跨域若无 CORS 会自然触发 error）
+          (async () => {
+            const merged = mergeXhrHeaders(meta.headers, body ?? undefined);
+            const { bytes, extraHeaders } = await serializeBody(body, meta.method, merged);
+            const hm = new Map<string, string>();
+            for (const [k, v] of merged) hm.set(k.toLowerCase(), v);
+            for (const [k, v] of extraHeaders) hm.set(k.toLowerCase(), v);
+            runLocalDirectXhr(xhr, meta, buildFetchHeaders(Array.from(hm.entries())), bytes);
+          })().catch(() => {
+            if (!meta.done) fallbackToNativeXhr(xhr, meta);
+          });
+          return;
+        }
         fallbackToNativeXhr(xhr, meta);
         return;
       }
@@ -557,49 +864,17 @@ export function installPageProxyHook(): void {
       }
 
       if (res.status === undefined && res.error) {
-        meta.usingProxy = false;
-        meta.done = true;
-        transitionState(xhr, meta, 4);
-        fireXhrEvent(xhr, 'error');
-        fireXhrEvent(xhr, 'loadend');
+        deliverXhrError(xhr, meta);
         return;
       }
 
       const bytes = res.body?.kind === 'bytes' ? base64ToBytes(res.body.base64) : new Uint8Array(0);
-      const headers = res.headers ?? [];
-      const ct = headers.find(([k]) => k.toLowerCase() === 'content-type')?.[1];
-      const status = res.status ?? 200;
-
-      if (meta.proxyState) {
-        meta.proxyState.status = status;
-        meta.proxyState.statusText = res.statusText ?? '';
-        meta.proxyState.headers = headers;
-      }
-      transitionState(xhr, meta, 2);
-
-      transitionState(xhr, meta, 3);
-      try {
-        xhr.dispatchEvent(new ProgressEvent('progress', { lengthComputable: true, loaded: bytes.byteLength, total: bytes.byteLength }));
-      } catch {
-        fireXhrEvent(xhr, 'progress', true);
-      }
-
-      const decoded = decodeXhrBody(xhr, bytes, ct);
-      if (meta.proxyState) {
-        meta.proxyState.response = decoded.response;
-        meta.proxyState.responseText = decoded.responseText;
-      }
-      meta.done = true;
-      meta.usingProxy = false;
-
-      // 关键：必须先进入 readyState = 4 并触发一次 readystatechange，老版 axios 依赖 readyState === 4 完成 Promise
-      transitionState(xhr, meta, 4);
-      try {
-        xhr.dispatchEvent(new ProgressEvent('load', { lengthComputable: true, loaded: bytes.byteLength, total: bytes.byteLength }));
-      } catch {
-        fireXhrEvent(xhr, 'load', true);
-      }
-      fireXhrEvent(xhr, 'loadend');
+      deliverXhrSnapshot(xhr, meta, {
+        status: res.status ?? 200,
+        statusText: res.statusText ?? '',
+        headers: res.headers ?? [],
+        body: bytes,
+      });
     })();
   };
 
@@ -609,6 +884,8 @@ export function installPageProxyHook(): void {
       meta.done = true;
       meta.usingProxy = false;
       clearXhrTimer(meta);
+      meta.localController?.abort();
+      meta.localController = undefined;
       if (meta.proxyCallId) {
         postToExt({ ns: MSG_NS, dir: 'page-to-ext', type: 'abort', id: meta.proxyCallId });
       }

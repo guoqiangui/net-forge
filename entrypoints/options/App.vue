@@ -1,16 +1,21 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue';import { browser } from 'wxt/browser';
-import type { CorsRule } from '@/lib/types';
+import { computed, onMounted, ref } from 'vue';
+import { browser } from 'wxt/browser';
+import type { CorsRule, ProxyLogEntry, ResponseRule, RewriteAction } from '@/lib/types';
 import { useNetForge } from '@/lib/useNetForge';
+import { createDefaultAction, summarizeAction } from '@/lib/response-rewriter';
+import { normalizeTargetOrigin } from '@/lib/rules';
 import RuleForm from './components/RuleForm.vue';
+import ResponseRuleForm from './components/ResponseRuleForm.vue';
 import LogTable from './components/LogTable.vue';
 import PermissionPanel from './components/PermissionPanel.vue';
 
-type TabKey = 'rules' | 'permissions' | 'logs';
+type TabKey = 'rules' | 'rewrite' | 'permissions' | 'logs';
 const tab = ref<TabKey>('rules');
 
 const {
   rules,
+  responseRules,
   globalEnabled,
   pauseLogging,
   grantedOrigins,
@@ -18,6 +23,7 @@ const {
   toast,
   hasFullInject,
   isRuleTargetGranted,
+  isOriginGranted,
   requestPermissionForOrigin,
   requestMultipleTargetPermissions,
   saveRulesBatch,
@@ -26,15 +32,23 @@ const {
   saveRule,
   toggleRule,
   removeRule,
+  saveResponseRule,
+  toggleResponseRule,
+  removeResponseRule,
+  moveResponseRule,
   setGlobalEnabled,
   setPauseLogging,
   clearAllLogs,
+  openOptions,
 } = useNetForge();
 
 const showForm = ref(false);
 const showBulkForm = ref(false);
 const bulkText = ref('');
 const editingRule = ref<Partial<CorsRule> | null>(null);
+
+const showRewriteForm = ref(false);
+const editingRewriteRule = ref<Partial<ResponseRule> | null>(null);
 
 const ungrantedTargetOrigins = computed(() => {
   const set = new Set<string>();
@@ -92,7 +106,6 @@ async function handleSave(input: Partial<CorsRule> & { id?: string }) {
   if (ok) {
     showForm.value = false;
     editingRule.value = null;
-    // 保存后若目标接口尚未授权，主动发起申请（用户手势链的异步延伸，部分浏览器需再点一次）
   }
 }
 
@@ -102,9 +115,133 @@ function confirmRemove(id: string, name: string) {
   }
 }
 
+// =========================================================================
+// 响应改写规则
+// =========================================================================
+function startCreateRewrite() {
+  editingRewriteRule.value = null;
+  showRewriteForm.value = true;
+  tab.value = 'rewrite';
+}
+
+function startEditRewrite(rule: ResponseRule) {
+  editingRewriteRule.value = { ...rule, actions: rule.actions.map((a) => ({ ...a })) };
+  showRewriteForm.value = true;
+}
+
+async function handleSaveRewrite(input: Partial<ResponseRule> & { id?: string }) {
+  const ok = await saveResponseRule(input);
+  if (ok) {
+    showRewriteForm.value = false;
+    editingRewriteRule.value = null;
+  }
+}
+
+function confirmRemoveRewrite(id: string, name: string) {
+  if (window.confirm(`确定删除改写规则「${name}」吗？`)) {
+    void removeResponseRule(id);
+  }
+}
+
+/** 若改写规则的 urlPattern 以 http(s)://host 开头，提取出目标 Origin，用于检测跨域代发是否就绪 */
+function extractOriginFromPattern(urlPattern: string): string | null {
+  const trimmed = urlPattern.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  try {
+    // 把 * 替换掉以便 URL 解析出 host（如 https://*.example.com/*）
+    const probe = trimmed.replace(/\*/g, 'wildcard');
+    return new URL(probe).origin;
+  } catch {
+    return null;
+  }
+}
+
+function findMatchingCorsRule(origin: string): CorsRule | undefined {
+  return rules.value.find((r) => r.enabled && normalizeTargetOrigin(r.targetOrigin) === origin);
+}
+
+function isOriginProxyReady(origin: string): boolean {
+  const cr = findMatchingCorsRule(origin);
+  return !!cr && isOriginGranted(origin);
+}
+
+/**
+ * 在按钮点击手势的同步栈内同时发起权限申请（确保弹出权限气泡）与跨域规则创建
+ */
+async function enableProxyForRewriteOrigin(origin: string): Promise<void> {
+  const permPromise = requestMultipleTargetPermissions([origin]);
+  const existing = rules.value.find((r) => normalizeTargetOrigin(r.targetOrigin) === origin);
+  const rulePromise = existing
+    ? toggleRule(existing.id, true).then(() => true)
+    : saveRule({
+        name: `自动代发 - ${origin}`,
+        targetOrigin: origin,
+        urlPattern: `${origin}/*`,
+        enabled: true,
+        credentials: 'include',
+        originMode: 'target',
+      });
+  await Promise.all([permPromise, rulePromise]);
+}
+
+async function handleEnableProxyAndSave(origin: string, rule: Partial<ResponseRule>) {
+  // 必须在点击手势的同步栈内立即触发 chrome.permissions.request（不能先 await 保存再 request，否则用户手势失效弹不出气泡）。
+  // 同时保存改写规则本身；即便用户在气泡里点了「拒绝」，改写规则也已保留，可稍后补授权限。
+  const permPromise = enableProxyForRewriteOrigin(origin);
+  await handleSaveRewrite(rule);
+  await permPromise;
+}
+
+function handleMockFromLog(log: ProxyLogEntry) {
+  let pathname = log.url;
+  let contentType = '';
+  try {
+    const u = new URL(log.url);
+    pathname = u.pathname || log.url;
+  } catch {
+    // 保持原字符串
+  }
+  const origHeaders = log.originalResHeaders ?? log.resHeaders ?? [];
+  contentType = origHeaders.find(([k]) => k.toLowerCase() === 'content-type')?.[1] ?? '';
+
+  let bodyText = log.originalResBodyPreview ?? log.resBodyPreview ?? '';
+  if (bodyText.includes('…(已截断预览')) {
+    bodyText = bodyText.split('\n…(已截断预览')[0] ?? bodyText;
+    window.alert('提示：该响应的日志预览超过 64KB 已被截断，生成的 Mock 只包含预览部分，建议保存后手动补全。');
+  }
+  try {
+    bodyText = JSON.stringify(JSON.parse(bodyText), null, 2);
+  } catch {
+    // 非 JSON 保持原文
+  }
+
+  const statusToMock = log.originalStatus ?? log.status ?? 200;
+  const actions: RewriteAction[] = [];
+  if (statusToMock !== 200) {
+    actions.push({ type: 'setStatus', status: statusToMock });
+  }
+  const replaceAction: RewriteAction = {
+    ...createDefaultAction('replaceBody'),
+    bodyText,
+    contentType,
+  };
+  actions.push(replaceAction);
+
+  openOptions('rewrite', undefined, {
+    name: `Mock ${pathname}`,
+    urlPattern: pathname,
+    methods: [log.method],
+    enabled: true,
+    stopOnMatch: true,
+    actions,
+  });
+}
+
 interface OptionsIntent {
   tab?: TabKey;
   prefill?: Partial<CorsRule> | null;
+  rewritePrefill?: Partial<ResponseRule> | null;
+  openNewRewriteForm?: boolean;
   ts?: number;
 }
 
@@ -117,6 +254,13 @@ async function consumeIntent() {
       if (intent.prefill) {
         editingRule.value = intent.prefill;
         showForm.value = true;
+      }
+      if (intent.openNewRewriteForm) {
+        startCreateRewrite();
+      }
+      if (intent.rewritePrefill) {
+        editingRewriteRule.value = intent.rewritePrefill;
+        showRewriteForm.value = true;
       }
       await browser.storage.session.remove('optionsIntent');
     }
@@ -133,14 +277,6 @@ onMounted(async () => {
     }
   });
 });
-
-async function handleSaveAndAuthorize(input: Partial<CorsRule> & { id?: string }) {
-  const ok = await saveRule(input);
-  if (ok) {
-    showForm.value = false;
-    editingRule.value = null;
-  }
-}
 </script>
 
 <template>
@@ -150,11 +286,11 @@ async function handleSaveAndAuthorize(input: Partial<CorsRule> & { id?: string }
         <span class="logo">NF</span>
         <div>
           <h1>net-forge 控制台</h1>
-          <p>后台代发跨域 · 按域精确授权 · 规则与请求日志管理</p>
+          <p>后台代发跨域 · 接口响应改写 · 按域精确授权 · 请求日志</p>
         </div>
       </div>
-      <div class="global-toggle">
-        <span :class="globalEnabled ? 'on-text' : 'off-text'">{{ globalEnabled ? '代发已开启' : '代发已关闭' }}</span>
+      <div class="global-toggle" :title="globalEnabled ? '点击全局暂停扩展所有功能（代发与响应改写同时停用）' : '点击恢复扩展全部功能'">
+        <span :class="globalEnabled ? 'on-text' : 'off-text'">{{ globalEnabled ? '总开关已开启' : '总开关已关闭' }}</span>
         <label class="toggle">
           <input
             type="checkbox"
@@ -168,7 +304,10 @@ async function handleSaveAndAuthorize(input: Partial<CorsRule> & { id?: string }
 
     <nav class="tabs">
       <button class="tab-btn" :class="{ active: tab === 'rules' }" @click="tab = 'rules'">
-        规则管理（{{ rules.length }}）
+        跨域代发（{{ rules.length }}）
+      </button>
+      <button class="tab-btn" :class="{ active: tab === 'rewrite' }" data-testid="tab-rewrite" @click="tab = 'rewrite'">
+        响应改写（{{ responseRules.length }}）
       </button>
       <button class="tab-btn" :class="{ active: tab === 'permissions' }" @click="tab = 'permissions'">
         权限管理
@@ -184,9 +323,9 @@ async function handleSaveAndAuthorize(input: Partial<CorsRule> & { id?: string }
       <div v-if="tab === 'rules'">
         <div class="section-head">
           <div>
-            <h2>跨域规则</h2>
+            <h2>跨域代发规则</h2>
             <p class="desc">
-              命中规则的 <code>fetch</code> / <code>XMLHttpRequest</code>（含 axios）将由扩展后台代发，绕过预检 OPTIONS、CORS 响应头校验、页面 CSP connect-src 与 Mixed Content 限制。上方规则优先匹配。
+              命中规则的 <code>fetch</code> / <code>XMLHttpRequest</code>（含 axios）将由扩展后台代发，绕过预检 OPTIONS、CORS 响应头校验、页面 CSP connect-src 与 Mixed Content 限制。上方规则优先匹配。需要改接口返回内容请去「响应改写」Tab。
             </p>
           </div>
           <div style="display: flex; gap: 10px; flex-wrap: wrap; justify-content: flex-end">
@@ -225,13 +364,13 @@ async function handleSaveAndAuthorize(input: Partial<CorsRule> & { id?: string }
         <RuleForm
           v-if="showForm"
           :initial="editingRule"
-          @save="handleSaveAndAuthorize"
+          @save="handleSave"
           @cancel="showForm = false; editingRule = null"
         />
 
         <div v-if="rules.length === 0 && !showForm" class="empty-card">
-          <p>还没有配置规则。</p>
-          <p class="muted">点击「+ 新建规则」添加目标接口域（例如 <code>http://api.localhost:8787</code>），然后按提示授权接口权限即可。</p>
+          <p>还没有配置跨域规则。</p>
+          <p class="muted">点击「+ 新建规则」或「批量添加域名」添加目标接口域（例如 <code>https://api.example.com</code>），然后授权接口权限。</p>
         </div>
 
         <div v-else class="rules-table-wrap">
@@ -263,13 +402,15 @@ async function handleSaveAndAuthorize(input: Partial<CorsRule> & { id?: string }
                 <td class="small">{{ rule.methods.length ? rule.methods.join(', ') : '全部' }}</td>
                 <td>
                   <span v-if="isRuleTargetGranted(rule)" class="badge badge-green">已授权</span>
-                  <button
-                    v-else
-                    class="btn btn-sm btn-warn"
-                    @click="requestPermissionForOrigin(rule.targetOrigin)"
-                  >
-                    授权接口
-                  </button>
+                  <template v-else>
+                    <div v-if="rule.enabled" class="inactive-hint">未生效（未授权）</div>
+                    <button
+                      class="btn btn-sm btn-warn"
+                      @click="requestPermissionForOrigin(rule.targetOrigin)"
+                    >
+                      授权接口
+                    </button>
+                  </template>
                 </td>
                 <td>
                   <button class="link-btn" @click="startEdit(rule)">编辑</button>
@@ -281,13 +422,115 @@ async function handleSaveAndAuthorize(input: Partial<CorsRule> & { id?: string }
         </div>
 
         <div class="tip-card">
-          <h4>使用须知与边界（第一期）</h4>
+          <h4>使用须知与边界</h4>
           <ul>
             <li>前端页面须具备<strong>注入权限</strong>（可在「权限管理」开启全网注入或授权具体前端域名），接口域名须具备<strong>代发权限</strong>。刚授权后已自动注入已打开页面，若仍报错请刷新网页一次。</li>
             <li>代发由扩展 Service Worker 发出，页面 DevTools Network 中不会显示真实请求，请在「请求日志」Tab 查看详情。</li>
-            <li>SSE / chunked 流式响应本期会等完整响应后一次性返回（AI 打字机类接口暂不适用）；WebSocket 不拦截。</li>
+            <li>SSE / chunked 流式响应会等完整响应后一次性返回（AI 打字机类接口暂不适用）；WebSocket 不拦截。</li>
             <li>跨站第三方 Cookie 是否携带受 Chrome SameSite 与第三方 Cookie 策略限制（localhost 不同端口属于 same-site，Lax Cookie 可携带）。</li>
           </ul>
+        </div>
+      </div>
+
+      <!-- 响应改写 Tab -->
+      <div v-else-if="tab === 'rewrite'">
+        <div class="section-head">
+          <div>
+            <h2>接口响应改写</h2>
+            <p class="desc">
+              在不改后端代码的前提下修改接口返回的状态码、JSON 字段、Body 或响应头，常用于模拟权限/角色、Mock 未开发好的接口、测试前端异常分支。
+            </p>
+          </div>
+          <button v-if="!showRewriteForm" class="btn btn-primary" data-testid="new-rewrite-rule" @click="startCreateRewrite">+ 新建改写规则</button>
+        </div>
+
+        <div class="rw-guide">
+          <strong>两条生效通道（自动路由，无需手动选择）：</strong>
+          <ul>
+            <li><strong>① 后台代发通道</strong>：请求同时命中「跨域代发规则」时，由扩展后台发请求并在后台改写——跨域、预检 403、CORS 未放行都能改。</li>
+            <li><strong>② 页面本地直连通道</strong>：未走代发但命中改写规则的请求（如<strong>同源接口</strong>，或<strong>服务端已放行 CORS 的跨域接口</strong>），由页面照常直连发请求再本地改写——<strong>无需开启代发</strong>，只需前端页面有注入权限。若跨域接口被 CORS 拦截（直连报跨域错误），再点规则旁的「开启代发」走通道 ①。</li>
+            <li><strong>多规则顺序</strong>：所有命中的启用规则会按列表<strong>从上到下依次执行</strong>（可用 ↑ / ↓ 调整顺序）。全局总开关关闭时改写同步失效。</li>
+          </ul>
+        </div>
+
+        <ResponseRuleForm
+          v-if="showRewriteForm"
+          :initial="editingRewriteRule"
+          :cors-rules="rules"
+          :granted-origins="grantedOrigins"
+          @save="handleSaveRewrite"
+          @cancel="showRewriteForm = false; editingRewriteRule = null"
+          @enable-proxy-and-save="handleEnableProxyAndSave"
+        />
+
+        <div v-if="responseRules.length === 0 && !showRewriteForm" class="empty-card">
+          <p>还没有配置响应改写规则。</p>
+          <p class="muted">点击「+ 新建改写规则」创建，或者去「请求日志」里找一条真实请求，点「存为 Mock 规则」一键生成。</p>
+        </div>
+
+        <div v-else class="rules-table-wrap">
+          <table class="rw-table">
+            <thead>
+              <tr>
+                <th style="width: 56px">启用</th>
+                <th style="width: 230px">名称 / URL 匹配</th>
+                <th>改写动作（顺序执行）</th>
+                <th style="width: 90px">顺序</th>
+                <th style="width: 110px">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(r, idx) in responseRules" :key="r.id" :class="{ disabled: !r.enabled }" :data-rw-id="r.id">
+                <td>
+                  <input
+                    type="checkbox"
+                    :checked="r.enabled"
+                    :data-testid="`rw-toggle-${r.id}`"
+                    class="rw-toggle"
+                    @change="(e) => toggleResponseRule(r.id, (e.target as HTMLInputElement).checked)"
+                  />
+                </td>
+                <td>
+                  <div class="r-name">{{ r.name }}</div>
+                  <div class="r-pattern mono" :title="r.urlPattern">{{ r.urlPattern }}</div>
+                  <template v-if="extractOriginFromPattern(r.urlPattern)">
+                    <div v-if="isOriginProxyReady(extractOriginFromPattern(r.urlPattern)!)" class="proxy-mini proxy-mini-ok">
+                      ✅ 已开启跨域代发通道（后台代发并改写）
+                    </div>
+                    <div v-else class="proxy-mini proxy-mini-neutral" :data-testid="`rw-proxy-warn-${r.id}`">
+                      跨域请求：若接口已支持 CORS 将自动走本地直连改写（无需代发）
+                      <button
+                        class="btn btn-xs btn-default proxy-btn"
+                        title="仅当接口直连报 CORS 跨域错误时才需要开启代发"
+                        :data-testid="`rw-enable-proxy-${r.id}`"
+                        @click="enableProxyForRewriteOrigin(extractOriginFromPattern(r.urlPattern)!)"
+                      >
+                        未通 CORS？一键开启代发
+                      </button>
+                    </div>
+                  </template>
+                  <div class="muted small">
+                    {{ r.methods.length ? r.methods.join(', ') : '全部方法' }}
+                    <template v-if="r.onlyWhenStatus != null"> · 仅当状态={{ r.onlyWhenStatus }}</template>
+                    <template v-if="r.stopOnMatch"> · 命中即停止</template>
+                  </div>
+                </td>
+                <td>
+                  <div class="action-chips">
+                    <span v-for="(a, ai) in r.actions" :key="ai" class="action-chip" :title="`动作类型：${a.type}`">{{ summarizeAction(a) }}</span>
+                  </div>
+                </td>
+                <td>
+                  <button class="link-btn" :disabled="idx === 0" :data-testid="`rw-up-${r.id}`" @click="moveResponseRule(r.id, -1)">↑</button>
+                  <button class="link-btn" :disabled="idx === responseRules.length - 1" :data-testid="`rw-down-${r.id}`" @click="moveResponseRule(r.id, 1)">↓</button>
+                </td>
+                <td>
+                  <button class="link-btn" :data-testid="`rw-edit-${r.id}`" @click="startEditRewrite(r)">编辑</button>
+                  <button class="link-btn danger" :data-testid="`rw-del-${r.id}`" @click="confirmRemoveRewrite(r.id, r.name)">删除</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
         </div>
       </div>
 
@@ -312,8 +555,8 @@ async function handleSaveAndAuthorize(input: Partial<CorsRule> & { id?: string }
       <div v-else>
         <div class="section-head">
           <div>
-            <h2>后台代发请求日志</h2>
-            <p class="desc">实时显示由扩展后台发出的跨域请求，点击行展开请求头 / 响应头 / Body 预览。</p>
+            <h2>请求日志（代发 + 直连改写）</h2>
+            <p class="desc">实时显示由扩展后台代发的请求以及被改写的本地直连请求。点「存为 Mock 规则」可把真实响应一键转成改写规则。</p>
           </div>
         </div>
         <LogTable
@@ -321,6 +564,7 @@ async function handleSaveAndAuthorize(input: Partial<CorsRule> & { id?: string }
           :pause-logging="pauseLogging"
           @clear="clearAllLogs"
           @toggle-pause="setPauseLogging"
+          @mock-rule="handleMockFromLog"
         />
       </div>
     </main>
@@ -379,6 +623,12 @@ h1 {
 .on-text {
   color: #059669;
   font-weight: 600;
+}
+.inactive-hint {
+  font-size: 11.5px;
+  color: #b45309;
+  margin-bottom: 4px;
+  line-height: 1.3;
 }
 .off-text {
   color: #64748b;
@@ -496,6 +746,20 @@ code {
   gap: 12px 16px;
   font-size: 13px;
 }
+.rw-guide {
+  background: #f5f3ff;
+  border: 1px solid #ddd6fe;
+  color: #4c1d95;
+  border-radius: 10px;
+  padding: 12px 18px;
+  margin-bottom: 18px;
+  font-size: 13px;
+  line-height: 1.65;
+}
+.rw-guide ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
 .empty-card {
   background: #fff;
   border: 1px dashed #cbd5e1;
@@ -506,6 +770,9 @@ code {
 .muted {
   color: #64748b;
   font-size: 13px;
+}
+.small {
+  font-size: 12px;
 }
 .rules-table-wrap {
   background: #fff;
@@ -518,7 +785,12 @@ code {
   min-width: 760px;
   border-collapse: collapse;
 }
-.rules-table th {
+.rw-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.rules-table th,
+.rw-table th {
   background: #f8fafc;
   text-align: left;
   padding: 11px 14px;
@@ -526,9 +798,11 @@ code {
   color: #475569;
   border-bottom: 1px solid #e2e8f0;
 }
-.rules-table td {
+.rules-table td,
+.rw-table td {
   padding: 12px 14px;
   border-bottom: 1px solid #f1f5f9;
+  vertical-align: top;
 }
 tr.disabled td {
   opacity: 0.55;
@@ -541,15 +815,56 @@ tr.disabled td {
 .r-pattern {
   font-size: 12px;
   color: #64748b;
+  word-break: break-all;
+}
+.action-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.proxy-mini {
+  margin-top: 6px;
+  font-size: 12px;
+  padding: 5px 8px;
+  border-radius: 6px;
+}
+.proxy-mini-ok {
+  color: #166534;
+  background: #f0fdf4;
+}
+.proxy-mini-warn {
+  color: #9a3412;
+  background: #fff7ed;
+  border: 1px solid #fdba74;
+}
+.proxy-mini-neutral {
+  color: #334155;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+.proxy-btn {
+  margin-left: 6px;
+  padding: 2px 8px;
+  font-size: 12px;
+}
+.action-chip {
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  color: #334155;
+  font-size: 12px;
+  padding: 2px 8px;
+  border-radius: 5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 }
-.small {
-  font-size: 12px;
-}
 .link-btn.danger {
   color: #dc2626;
+}
+.link-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 .bulk-card {
   background: #fff;

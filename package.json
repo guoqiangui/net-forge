@@ -2,7 +2,7 @@
   "name": "net-forge",
   "version": "0.1.0",
   "private": true,
-  "description": "Chrome MV3 扩展：通过后台代发允许跨域，预留接口响应改写能力",
+  "description": "Chrome MV3 扩展：后台代发允许跨域 + 接口响应改写与 Mock（可选站点权限）",
   "type": "module",
   "scripts": {
     "dev": "wxt",

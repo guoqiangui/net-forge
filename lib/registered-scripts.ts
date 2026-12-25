@@ -113,11 +113,15 @@ export async function injectIntoOpenTabs(origins: string[]): Promise<void> {
     try {
       await browser.scripting.executeScript({
         target: { tabId: tab.id, allFrames: true },
+        world: 'ISOLATED',
         // 动态注册的脚本不在静态 manifest 列表中，需绕过 WXT ScriptPublicPath 字面量约束
         files: BRIDGE_FILES as never,
       });
       await browser.scripting.executeScript({
         target: { tabId: tab.id, allFrames: true },
+        // 关键：必须显式指定 MAIN world！executeScript 默认运行在 ISOLATED 隔离世界，
+        // 否则 hook 装到了扩展沙箱的 window.fetch 上，业务页面的 fetch/XHR 完全不会被拦截。
+        world: 'MAIN',
         files: MAIN_FILES as never,
       });
     } catch {

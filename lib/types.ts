@@ -18,6 +18,52 @@ export interface CorsRule {
   removeHeaders: string[];
 }
 
+export type RewriteActionType =
+  | 'setStatus'
+  | 'replaceBody'
+  | 'jsonPath'
+  | 'textReplace'
+  | 'modifyHeaders';
+
+export type JsonValueType = 'string' | 'number' | 'boolean' | 'json';
+
+export interface RewriteAction {
+  type: RewriteActionType;
+  /** setStatus: 100~599 */
+  status?: number;
+  /** replaceBody */
+  bodyText?: string;
+  contentType?: string;
+  /** jsonPath */
+  path?: string;
+  op?: 'set' | 'delete';
+  valueType?: JsonValueType;
+  value?: string;
+  /** textReplace */
+  pattern?: string;
+  replacement?: string;
+  regex?: boolean;
+  flags?: string;
+  /** modifyHeaders */
+  addHeaders?: Record<string, string>;
+  removeHeaders?: string[];
+}
+
+export interface ResponseRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  /** URL 匹配模式：包含 * 时按通配匹配，否则按子串匹配 */
+  urlPattern: string;
+  /** 空数组表示全部方法 */
+  methods: string[];
+  /** 仅当进入该规则时当前 status 等于此值才执行 */
+  onlyWhenStatus?: number | null;
+  /** true 时命中并执行本规则动作后，不再继续执行后面命中的改写规则（适合精确 Mock 置顶短路） */
+  stopOnMatch?: boolean;
+  actions: RewriteAction[];
+}
+
 export interface AppSettings {
   /** 全局总开关 */
   enabled: boolean;
@@ -52,6 +98,9 @@ export interface ProxyResponsePayload {
   elapsedMs?: number;
   ruleId?: string;
   ruleName?: string;
+  modified?: boolean;
+  rewriteRules?: string[];
+  rewriteWarnings?: string[];
 }
 
 export interface ProxyLogEntry {
@@ -75,17 +124,32 @@ export interface ProxyLogEntry {
   resBodyPreview?: string;
   reqBytes?: number;
   resBytes?: number;
+  /** 请求来源通道：后台代发（默认）或页面本地直连 */
+  channel?: 'proxy' | 'direct';
+  /** 是否经过了响应改写 */
+  modified?: boolean;
+  /** 命中的响应改写规则名 */
+  rewriteRules?: string[];
+  /** 响应改写过程中的非致命警告（如非 JSON 跳过路径修改） */
+  rewriteWarnings?: string[];
+  /** 改写前的原始响应信息（仅 modified 时填写） */
+  originalStatus?: number;
+  originalStatusText?: string;
+  originalResHeaders?: Array<[string, string]>;
+  originalResBodyPreview?: string;
 }
 
 export type PortMessageToBg =
   | { type: 'req'; id: string; payload: ProxyRequestPayload }
   | { type: 'abort'; id: string }
   | { type: 'get-target-origins' }
+  | { type: 'local-log'; entry: ProxyLogEntry }
   | { type: 'ping' };
 
 export type PortMessageFromBg =
   | { type: 'res'; id: string; payload: ProxyResponsePayload }
   | { type: 'target-origins'; origins: string[] }
+  | { type: 'rewrite-rules'; rules: ResponseRule[] }
   | { type: 'pong' };
 
 // window.postMessage 信封（MAIN world <-> ISOLATED bridge）
@@ -95,6 +159,7 @@ export type WindowEnvelope =
   | { ns: typeof MSG_NS; dir: 'page-to-ext'; type: 'req'; id: string; payload: ProxyRequestPayload }
   | { ns: typeof MSG_NS; dir: 'page-to-ext'; type: 'abort'; id: string }
   | { ns: typeof MSG_NS; dir: 'page-to-ext'; type: 'hello' }
+  | { ns: typeof MSG_NS; dir: 'page-to-ext'; type: 'local-log'; entry: ProxyLogEntry }
   | { ns: typeof MSG_NS; dir: 'ext-to-page'; type: 'ack'; id: string }
   | {
       ns: typeof MSG_NS;
@@ -103,12 +168,14 @@ export type WindowEnvelope =
       id: string;
       payload: ProxyResponsePayload;
     }
-  | { ns: typeof MSG_NS; dir: 'ext-to-page'; type: 'target-origins'; origins: string[] };
+  | { ns: typeof MSG_NS; dir: 'ext-to-page'; type: 'target-origins'; origins: string[] }
+  | { ns: typeof MSG_NS; dir: 'ext-to-page'; type: 'rewrite-rules'; rules: ResponseRule[] };
 
 export const INJECT_ORIGINS = ['http://*/*', 'https://*/*'] as const;
 
 export const STORAGE_KEYS = {
   rules: 'local:rules',
+  responseRules: 'local:responseRules',
   globalEnabled: 'local:globalEnabled',
   pauseLogging: 'local:pauseLogging',
   logs: 'session:logs',

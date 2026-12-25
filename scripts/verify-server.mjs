@@ -1,6 +1,7 @@
 import http from 'node:http';
 
 const PAGE_PORT = Number(process.env.PAGE_PORT || 3000);
+const CORS_PAGE_PORT = Number(process.env.CORS_PAGE_PORT || 3001);
 const API_PORT = Number(process.env.API_PORT || 8787);
 const API_HOST = `http://api.localhost:${API_PORT}`;
 
@@ -11,6 +12,9 @@ const stats = {
   lastReqHeaders: {},
   lastReqOrigin: null,
   lastReqCookie: null,
+  localUserHits: 0,
+  authProfileHits: 0,
+  corsMeHits: 0,
 };
 
 const PAGE_HTML = `<!doctype html>
@@ -164,6 +168,18 @@ function sendJson(res, status, obj, extraHeaders = {}) {
 }
 
 const pageServer = http.createServer(async (req, res) => {
+  const urlObj = new URL(req.url || '/', `http://localhost:${PAGE_PORT}`);
+  // 同源 JSON 接口：验证「本地直连改写通道」（无跨域、无需代发权限）
+  if (urlObj.pathname === '/local/api/user') {
+    stats.localUserHits += 1;
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'X-Local-Tag': 'original',
+      'Cache-Control': 'no-store',
+    });
+    res.end(JSON.stringify({ code: 0, data: { name: 'Alice', role: 'user' }, ts: Date.now() }));
+    return;
+  }
   if (req.url === '/' || req.url.startsWith('/index.html')) {
     res.writeHead(200, {
       'Content-Type': 'text/html; charset=utf-8',
@@ -178,6 +194,21 @@ const pageServer = http.createServer(async (req, res) => {
   res.end('Not found');
 });
 
+// 模拟「服务端已支持跨域」的前端业务站点（无严格 CSP，跨源由接口返回 CORS 头放行）
+const corsPageHtml = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8" /><title>CORS 业务系统模拟页</title></head>
+<body><h3>CORS Business SPA (port ${CORS_PAGE_PORT})</h3><p>页面地址：${'http://localhost:' + CORS_PAGE_PORT}</p></body></html>`;
+
+const corsPageServer = http.createServer((req, res) => {
+  if (req.url === '/' || req.url.startsWith('/index.html') || req.url.startsWith('/login')) {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end(corsPageHtml);
+    return;
+  }
+  res.writeHead(404, { 'Content-Type': 'text/plain' });
+  res.end('Not found');
+});
+
 const apiServer = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://api.localhost:${API_PORT}`);
   const pathname = url.pathname;
@@ -186,6 +217,17 @@ const apiServer = http.createServer(async (req, res) => {
   stats.lastReqCookie = req.headers.cookie ?? null;
 
   if (req.method === 'OPTIONS') {
+    // 已支持 CORS 的接口：预检正常 204 放行
+    if (pathname === '/api/cors-me') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': req.headers.origin || '*',
+        'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type, X-Token',
+        'Access-Control-Allow-Credentials': 'true',
+      });
+      res.end();
+      return;
+    }
     stats.optionsCount += 1;
     stats.optionsPaths.push(pathname);
     console.log(`[API] 收到 OPTIONS 预检请求: ${pathname} -> 返回 403（拒绝预检）`);
@@ -225,6 +267,28 @@ const apiServer = http.createServer(async (req, res) => {
         sendJson(res, 200, { slow: true });
       }
     }, 4000);
+    return;
+  }
+
+  if (pathname === '/api/auth-profile') {
+    stats.authProfileHits += 1;
+    sendJson(res, 401, {
+      code: 40101,
+      msg: 'token expired',
+      data: { role: 'guest' },
+    });
+    return;
+  }
+
+  if (pathname === '/api/cors-me') {
+    stats.corsMeHits += 1;
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Access-Control-Allow-Origin': req.headers.origin || '*',
+      'Access-Control-Allow-Credentials': 'true',
+      'Cache-Control': 'no-store',
+    });
+    res.end(JSON.stringify({ code: 0, msg: 'ok', data: { name: 'Bob', roles: ['guest'] } }));
     return;
   }
 
@@ -284,6 +348,10 @@ const apiServer = http.createServer(async (req, res) => {
 
 pageServer.listen(PAGE_PORT, '127.0.0.1', () => {
   console.log(`[PAGE] 前端测试页: http://localhost:${PAGE_PORT} （带严格 CSP connect-src 'self'）`);
+});
+
+corsPageServer.listen(CORS_PAGE_PORT, '127.0.0.1', () => {
+  console.log(`[CORS_PAGE] CORS 业务模拟页: http://localhost:${CORS_PAGE_PORT} （无严格 CSP）`);
 });
 
 apiServer.listen(API_PORT, '127.0.0.1', () => {
