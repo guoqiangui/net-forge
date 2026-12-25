@@ -1,10 +1,19 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import type { CorsRule, JsonValueType, ResponseRule, RewriteAction, RewriteActionType } from '@/lib/types';
+import type {
+  CorsRule,
+  JsonValueType,
+  ParamCondition,
+  ParamMatchOp,
+  ResponseRule,
+  RewriteAction,
+  RewriteActionType,
+} from '@/lib/types';
 import { normalizeTargetOrigin } from '@/lib/rules';
 import { isOriginCovered } from '@/lib/permissions-core';
 import {
   ACTION_TYPE_LABELS,
+  PARAM_OP_LABELS,
   TEMPLATE_HINT,
   applyResponseRewrite,
   createDefaultAction,
@@ -58,11 +67,31 @@ const methodsText = ref('');
 const onlyWhenStatusText = ref('');
 const stopOnMatch = ref(false);
 const enabled = ref(true);
+const queryConditions = ref<ParamCondition[]>([]);
+const bodyConditions = ref<ParamCondition[]>([]);
+const bodyContains = ref('');
+const bodyRegex = ref('');
 const actions = ref<ActionDraft[]>([]);
 const error = ref('');
 
 const newActionType = ref<RewriteActionType>('setStatus');
+const PARAM_OPS: ParamMatchOp[] = ['eq', 'neq', 'contains', 'gt', 'lt', 'regex', 'exists', 'notExists'];
+const VALUETYPES: Array<{ value: JsonValueType; label: string }> = [
+  { value: 'string', label: '字符串' },
+  { value: 'number', label: '数字' },
+  { value: 'boolean', label: '布尔' },
+  { value: 'json', label: 'JSON' },
+];
+
+const showPayloadImport = ref(false);
+const payloadImportText = ref('');
+const payloadImportMsg = ref('');
+const payloadImportTarget = ref<'body' | 'query'>('body');
+
 const showPreview = ref(false);
+const previewUrl = ref('');
+const previewMethod = ref('POST');
+const previewPayloadText = ref('{"type":[3]}');
 const previewStatusText = ref('401');
 const previewBodyText = ref('{\n  "code": 40101,\n  "msg": "token expired",\n  "data": { "role": "guest" }\n}');
 
@@ -100,11 +129,132 @@ function resetFrom(val: Partial<ResponseRule> | null) {
   onlyWhenStatusText.value = val?.onlyWhenStatus != null ? String(val.onlyWhenStatus) : '';
   stopOnMatch.value = !!val?.stopOnMatch;
   enabled.value = val?.enabled ?? true;
+  queryConditions.value = (val?.queryConditions ?? []).map((c) => ({ ...c, valueType: c.valueType ?? 'string', value: c.value ?? '' }));
+  bodyConditions.value = (val?.bodyConditions ?? []).map((c) => ({ ...c, valueType: c.valueType ?? 'string', value: c.value ?? '' }));
+  bodyContains.value = val?.bodyContains ?? '';
+  bodyRegex.value = val?.bodyRegex ?? '';
   actions.value = (val?.actions?.length ? val.actions : [createDefaultAction('setStatus')]).map(draftFromAction);
   error.value = '';
+  payloadImportMsg.value = '';
+  previewUrl.value = '';
+  previewPayloadText.value = '{"type":[3]}';
 }
 
-watch(() => props.initial, (val) => resetFrom(val), { immediate: true });
+watch(
+  () => props.initial,
+  (val) => {
+    resetFrom(val);
+    // 新建规则默认给一个简单的演示 payload；若预填了 URL 则同步到预览地址
+    previewUrl.value = val?.urlPattern || '';
+  },
+  { immediate: true },
+);
+
+function addCond(list: ParamCondition[]) {
+  list.push({ key: '', op: 'eq', valueType: 'string', value: '' });
+}
+
+/** 递归把 JSON 对象的标量 / 数组字段拍平成「路径 → 值」条件（数组整体保留为 JSON 值，如 type: [3]） */
+function collectLeafConditions(obj: Record<string, unknown>, prefix = ''): ParamCondition[] {
+  const out: ParamCondition[] = [];
+  for (const [k, v] of Object.entries(obj)) {
+    const fullKey = prefix ? `${prefix}.${k}` : k;
+    if (v === null) {
+      out.push({ key: fullKey, op: 'eq', valueType: 'json', value: 'null' });
+    } else if (Array.isArray(v) || typeof v === 'object') {
+      // 数组直接保留 JSON 整体比较（如 type = [3]）；嵌套对象递归展开方便按叶子字段筛选
+      if (Array.isArray(v)) {
+        out.push({ key: fullKey, op: 'eq', valueType: 'json', value: JSON.stringify(v) });
+      } else {
+        out.push(...collectLeafConditions(v as Record<string, unknown>, fullKey));
+      }
+    } else if (typeof v === 'number') {
+      out.push({ key: fullKey, op: 'eq', valueType: 'number', value: String(v) });
+    } else if (typeof v === 'boolean') {
+      out.push({ key: fullKey, op: 'eq', valueType: 'boolean', value: String(v) });
+    } else {
+      out.push({ key: fullKey, op: 'eq', valueType: 'string', value: String(v) });
+    }
+  }
+  return out;
+}
+
+function applyPayloadImport() {
+  payloadImportMsg.value = '';
+  const raw = payloadImportText.value.trim();
+  if (!raw) {
+    payloadImportMsg.value = '请先粘贴一段示例内容，例如 {"type":[3]}';
+    return;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    // 尝试按 URL 查询串或表单串解析
+    if (raw.includes('=')) {
+      const qIndex = raw.indexOf('?');
+      const qs = qIndex >= 0 ? raw.slice(qIndex + 1).split('#')[0] : raw;
+      const sp = new URLSearchParams(qs);
+      const conds: ParamCondition[] = [];
+      const seen = new Set<string>();
+      for (const [k, v] of sp.entries()) {
+        if (seen.has(k)) continue;
+        seen.add(k);
+        conds.push({ key: k, op: 'eq', valueType: 'string', value: v });
+      }
+      if (conds.length > 0) {
+        const list = payloadImportTarget.value === 'query' ? queryConditions.value : bodyConditions.value;
+        list.push(...conds);
+        // 同步到预览区方便立即测试
+        previewPayloadText.value = raw.startsWith('http') ? JSON.stringify(Object.fromEntries(new URLSearchParams(qs))) : raw;
+        if (payloadImportTarget.value === 'body') previewMethod.value = 'POST';
+        payloadImportMsg.value = `✅ 已识别 ${conds.length} 个参数并添加到条件列表，可继续手动删改`;
+        return;
+      }
+    }
+    payloadImportMsg.value = '无法解析为 JSON 或 URL 查询串，请检查格式（例如 {"type":[3]}）';
+    return;
+  }
+
+  if (payloadImportTarget.value === 'body') {
+    if (Array.isArray(parsed) || parsed === null || typeof parsed !== 'object') {
+      bodyConditions.value.push({
+        key: '$',
+        op: 'eq',
+        valueType: 'json',
+        value: JSON.stringify(parsed),
+      });
+    } else {
+      const conds = collectLeafConditions(parsed as Record<string, unknown>);
+      bodyConditions.value.push(...conds);
+    }
+    previewPayloadText.value = JSON.stringify(parsed);
+    if (previewMethod.value === 'GET') previewMethod.value = 'POST';
+    payloadImportMsg.value = `✅ 已提取 ${Array.isArray(parsed) || parsed === null || typeof parsed !== 'object' ? 1 : Object.keys(parsed as object).length} 个条件（数组作为整体匹配），可在下方删除不需要的条件`;
+  } else {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      payloadImportMsg.value = 'URL 参数匹配需要一个键值对 JSON，例如 {"type":3}';
+      return;
+    }
+    const conds = collectLeafConditions(parsed as Record<string, unknown>);
+    queryConditions.value.push(...conds);
+    previewPayloadText.value = JSON.stringify(parsed);
+    payloadImportMsg.value = `✅ 已提取 ${conds.length} 个 URL 参数条件（拼接到下方预览 URL 上）`;
+    const base = (previewUrl.value || urlPattern.value || 'https://example.com/api').split('?')[0]!;
+    const qs = Object.entries(parsed as Record<string, unknown>)
+      .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(typeof v === 'object' ? JSON.stringify(v) : String(v))}`)
+      .join('&');
+    previewUrl.value = `${base}?${qs}`;
+  }
+}
+
+const hasParamFilter = computed(
+  () =>
+    queryConditions.value.length > 0 ||
+    bodyConditions.value.length > 0 ||
+    bodyContains.value.trim().length > 0 ||
+    bodyRegex.value.trim().length > 0,
+);
 
 function parseMethods(): string[] {
   return Array.from(
@@ -205,6 +355,10 @@ function buildPayload(): Partial<ResponseRule> {
     methods: parseMethods(),
     onlyWhenStatus: parseOnlyWhenStatus(),
     stopOnMatch: stopOnMatch.value,
+    queryConditions: queryConditions.value.map((c) => ({ ...c })),
+    bodyConditions: bodyConditions.value.map((c) => ({ ...c })),
+    bodyContains: bodyContains.value,
+    bodyRegex: bodyRegex.value,
     actions: toActions(),
   };
 }
@@ -253,7 +407,16 @@ const previewResult = computed(() => {
     id: 'preview',
     enabled: true,
   } as ResponseRule;
-  const res = applyResponseRewrite(snap, [testRule], parseMethods()[0] || 'GET', 'https://preview.local/api/rewrite-test');
+  const method = (previewMethod.value || parseMethods()[0] || 'POST').toUpperCase();
+  let testUrl = (previewUrl.value || '').trim();
+  if (!testUrl) {
+    // 用规则自身的匹配模式拼一个可匹配的模拟地址，避免写 /api/x 时测不上子串
+    const p = urlPattern.value.trim().replace(/\*/g, 'demo');
+    testUrl = p.startsWith('http') ? p : `https://preview.local${p.startsWith('/') ? '' : '/'}${p || 'api/test'}`;
+  }
+  const res = applyResponseRewrite(snap, [testRule], method, testUrl, undefined, {
+    bodyText: previewPayloadText.value,
+  });
   let pretty = new TextDecoder('utf-8').decode(res.response.body);
   try {
     pretty = JSON.stringify(JSON.parse(pretty), null, 2);
@@ -267,6 +430,8 @@ const previewResult = computed(() => {
     body: pretty,
     warnings: res.warnings,
     modified: res.modified,
+    url: testUrl,
+    method,
   };
 });
 
@@ -377,6 +542,104 @@ const proxyReady = computed(() => {
         <label class="inline-label">
           <input v-model="stopOnMatch" type="checkbox" data-testid="rw-stop-on-match" /> 命中本规则后不再执行后续命中的改写规则（适合精确 Mock）
         </label>
+      </div>
+    </div>
+
+    <!-- 参数筛选条件（URL Query / 请求体 Payload） -->
+    <div class="param-filter-box">
+      <div class="param-filter-head">
+        <div>
+          <strong>参数筛选条件（可选）</strong>
+          <span class="param-badge" :class="hasParamFilter ? 'on' : ''">{{ hasParamFilter ? '已启用参数过滤' : '不限参数' }}</span>
+        </div>
+        <button type="button" class="link-btn" data-testid="btn-toggle-payload-import" @click="showPayloadImport = !showPayloadImport">
+          {{ showPayloadImport ? '收起批量导入' : '⚡ 粘贴示例 JSON / 参数自动提取条件' }}
+        </button>
+      </div>
+      <p class="param-desc">
+        默认只按 URL + 方法匹配；配置了下方任一条件后，<strong>必须 URL、方法、所有参数条件全部满足才改写</strong>。参数不满足的请求完全走原生请求，不受任何干扰。
+      </p>
+
+      <div v-if="showPayloadImport" class="payload-import-panel">
+        <div class="inline-controls">
+          <label class="inline-label">导入到：</label>
+          <select v-model="payloadImportTarget" class="input select-sm">
+            <option value="body">请求体 Payload（POST body JSON）</option>
+            <option value="query">URL Query 参数（?a=1&b=2）</option>
+          </select>
+          <span class="sub-inline">示例：{"type":[3]} 或 {"type":3,"scene":"pc"}</span>
+        </div>
+        <textarea
+          v-model="payloadImportText"
+          data-testid="payload-import-text"
+          class="input mono-area"
+          rows="3"
+          placeholder='粘贴请求示例，如 {"type":[3]}'
+          style="margin-top: 8px"
+        ></textarea>
+        <div style="display: flex; align-items: center; gap: 12px; margin-top: 6px">
+          <button type="button" class="btn btn-sm btn-primary" data-testid="btn-apply-payload-import" @click="applyPayloadImport">自动提取为匹配条件</button>
+          <span class="import-msg">{{ payloadImportMsg }}</span>
+        </div>
+      </div>
+
+      <!-- Payload 条件 -->
+      <div class="cond-group">
+        <div class="cond-group-title">
+          <span>① 请求体（Payload）字段匹配</span>
+          <button type="button" class="btn btn-xs btn-default" data-testid="btn-add-body-cond" @click="addCond(bodyConditions)">+ 添加 Payload 条件</button>
+        </div>
+        <div v-if="bodyConditions.length === 0" class="cond-empty">未设置请求体字段条件（如需匹配 body 中 type 为 [3]，点「+ 添加 Payload 条件」）</div>
+        <div v-for="(c, idx) in bodyConditions" :key="idx" class="cond-row" :data-testid="`body-cond-row-${idx}`">
+          <input v-model="c.key" class="input cond-key" :data-testid="`body-cond-key-${idx}`" placeholder="字段路径，如 type / query.type" />
+          <select v-model="c.op" class="input cond-op" :data-testid="`body-cond-op-${idx}`">
+            <option v-for="op in PARAM_OPS" :key="op" :value="op">{{ PARAM_OP_LABELS[op] }}</option>
+          </select>
+          <template v-if="c.op !== 'exists' && c.op !== 'notExists'">
+            <select v-model="c.valueType" class="input cond-vt" :data-testid="`body-cond-vt-${idx}`">
+              <option v-for="vt in VALUETYPES" :key="vt.value" :value="vt.value">{{ vt.label }}</option>
+            </select>
+            <input v-model="c.value" class="input cond-val" :data-testid="`body-cond-value-${idx}`" :placeholder="c.valueType === 'json' ? '数组如 [3]，或合法 JSON' : '如 admin'" />
+          </template>
+          <div v-else class="cond-noval">无需填值</div>
+          <button type="button" class="btn btn-xs btn-danger" @click="bodyConditions.splice(idx, 1)">删除</button>
+        </div>
+        <div class="sub-hint">
+          值类型选 <strong>JSON</strong> 时值 <code>[3]</code> 会严格匹配数组 <code>[3]</code>（不等于数字 <code>3</code> 也不等于 <code>[3,1]</code>）；若后端传的是数字 <code>3</code>，请选值类型 <strong>数字</strong> 填 <code>3</code>。
+          嵌套字段写路径如 <code>filter.type</code>；填 <code>$</code> 表示匹配整个请求体。
+        </div>
+      </div>
+
+      <!-- Query 条件 -->
+      <div class="cond-group">
+        <div class="cond-group-title">
+          <span>② URL 查询参数（Query String）匹配</span>
+          <button type="button" class="btn btn-xs btn-default" data-testid="btn-add-query-cond" @click="addCond(queryConditions)">+ 添加 URL 参数条件</button>
+        </div>
+        <div v-if="queryConditions.length === 0" class="cond-empty">未设置 URL 参数条件（如 <code>?type=3</code>）</div>
+        <div v-for="(c, idx) in queryConditions" :key="idx" class="cond-row" :data-testid="`query-cond-row-${idx}`">
+          <input v-model="c.key" class="input cond-key" :data-testid="`query-cond-key-${idx}`" placeholder="参数名，如 type" />
+          <select v-model="c.op" class="input cond-op" :data-testid="`query-cond-op-${idx}`">
+            <option v-for="op in PARAM_OPS" :key="op" :value="op">{{ PARAM_OP_LABELS[op] }}</option>
+          </select>
+          <template v-if="c.op !== 'exists' && c.op !== 'notExists'">
+            <select v-model="c.valueType" class="input cond-vt" :data-testid="`query-cond-vt-${idx}`">
+              <option v-for="vt in VALUETYPES" :key="vt.value" :value="vt.value">{{ vt.label }}</option>
+            </select>
+            <input v-model="c.value" class="input cond-val" :data-testid="`query-cond-value-${idx}`" placeholder="期望值" />
+          </template>
+          <div v-else class="cond-noval">无需填值</div>
+          <button type="button" class="btn btn-xs btn-danger" @click="queryConditions.splice(idx, 1)">删除</button>
+        </div>
+      </div>
+
+      <!-- 原文匹配兜底 -->
+      <div class="cond-group">
+        <div class="cond-group-title"><span>③ 请求体原文匹配（兜底，任意格式 body 都能用）</span></div>
+        <div class="grid-2" style="gap: 10px">
+          <input v-model="bodyContains" data-testid="body-contains-input" class="input" placeholder='原文包含字符串，例如 "type":[3]' />
+          <input v-model="bodyRegex" data-testid="body-regex-input" class="input" placeholder='原文正则（可选），例如 "type"\s*:\s*\[\s*3\s*\]' />
+        </div>
       </div>
     </div>
 
@@ -518,20 +781,37 @@ const proxyReady = computed(() => {
       <div v-if="showPreview" class="preview-body">
         <div class="grid-preview">
           <div>
-            <label>模拟原始状态码</label>
-            <input v-model="previewStatusText" class="input" />
+            <div class="grid-2" style="gap: 8px">
+              <div>
+                <label>模拟请求方法</label>
+                <select v-model="previewMethod" class="input">
+                  <option>GET</option><option>POST</option><option>PUT</option><option>DELETE</option><option>PATCH</option>
+                </select>
+              </div>
+              <div>
+                <label>模拟原始状态码</label>
+                <input v-model="previewStatusText" class="input" />
+              </div>
+            </div>
+            <label class="mt-label">模拟请求 URL</label>
+            <input v-model="previewUrl" data-testid="preview-url-input" class="input mono-area" placeholder="留空则按上方 URL 匹配模式生成" />
+            <label class="mt-label">模拟请求 Payload（POST body）</label>
+            <textarea v-model="previewPayloadText" data-testid="preview-payload-input" class="input mono-area" rows="3" placeholder='如 {"type":[3]}'></textarea>
             <label class="mt-label">模拟原始响应 Body</label>
-            <textarea v-model="previewBodyText" class="input mono-area" rows="8"></textarea>
+            <textarea v-model="previewBodyText" class="input mono-area" rows="6"></textarea>
             <button type="button" class="link-btn" style="padding-left:0" @click="useMockAsPreview">↑ 使用表单中填写的 Mock 内容</button>
           </div>
           <div v-if="previewResult">
             <label>
-              改写后输出：
+              匹配结果：
               <span class="badge" :class="previewResult.modified ? 'badge-purple' : 'badge-gray'">
-                {{ previewResult.modified ? '已触发改写' : '未命中改写' }}
+                {{ previewResult.modified ? '✅ 条件满足，触发改写' : '⏭ 未命中（参数或 URL 不匹配），返回原始响应' }}
               </span>
-              <strong>HTTP {{ previewResult.status }} {{ previewResult.statusText }}</strong>
             </label>
+            <div class="sub-hint mono" style="word-break: break-all; margin-bottom: 6px">
+              测试请求：{{ previewResult.method }} {{ previewResult.url }}
+            </div>
+            <label>改写后输出：<strong>HTTP {{ previewResult.status }} {{ previewResult.statusText }}</strong></label>
             <pre class="code-block preview-out">{{ previewResult.body || '（空响应体）' }}</pre>
             <label>响应头</label>
             <pre class="code-block">{{ previewResult.headers.map(([k, v]) => `${k}: ${v}`).join('\n') || '（无）' }}</pre>
@@ -767,7 +1047,84 @@ label {
   padding: 8px 12px;
   border-radius: 6px;
   margin: 10px 0;
+}
+.param-filter-box {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  padding: 12px 14px;
+  margin-bottom: 16px;
+}
+.param-filter-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.param-badge {
+  display: inline-block;
+  margin-left: 8px;
+  font-size: 11.5px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #64748b;
+}
+.param-badge.on {
+  background: #e0e7ff;
+  color: #3730a3;
+  font-weight: 600;
+}
+.param-desc {
+  font-size: 12px;
+  color: #64748b;
+  margin: 6px 0 10px;
   line-height: 1.5;
+}
+.payload-import-panel {
+  background: #eef2ff;
+  border: 1px solid #c7d2fe;
+  border-radius: 6px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+.import-msg {
+  font-size: 12px;
+  color: #047857;
+}
+.cond-group {
+  margin-top: 10px;
+}
+.cond-group-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: #334155;
+  margin-bottom: 6px;
+}
+.cond-empty {
+  font-size: 12px;
+  color: #94a3b8;
+  padding: 4px 0;
+}
+.cond-row {
+  display: grid;
+  grid-template-columns: 1.3fr 105px 95px 1.4fr auto;
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.cond-noval {
+  font-size: 12px;
+  color: #94a3b8;
+}
+@media (max-width: 780px) {
+  .cond-row {
+    grid-template-columns: 1fr 1fr;
+  }
 }
 .preview-box {
   border: 1px solid #e2e8f0;

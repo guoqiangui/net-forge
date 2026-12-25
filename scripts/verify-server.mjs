@@ -15,6 +15,8 @@ const stats = {
   localUserHits: 0,
   authProfileHits: 0,
   corsMeHits: 0,
+  menusHits: 0,
+  lastMenusBody: '',
 };
 
 const PAGE_HTML = `<!doctype html>
@@ -218,7 +220,7 @@ const apiServer = http.createServer(async (req, res) => {
 
   if (req.method === 'OPTIONS') {
     // 已支持 CORS 的接口：预检正常 204 放行
-    if (pathname === '/api/cors-me') {
+    if (pathname === '/api/cors-me' || pathname === '/permission/v1/currentUser/menus') {
       res.writeHead(204, {
         'Access-Control-Allow-Origin': req.headers.origin || '*',
         'Access-Control-Allow-Methods': 'GET,POST,PUT,DELETE,OPTIONS',
@@ -289,6 +291,28 @@ const apiServer = http.createServer(async (req, res) => {
       'Cache-Control': 'no-store',
     });
     res.end(JSON.stringify({ code: 0, msg: 'ok', data: { name: 'Bob', roles: ['guest'] } }));
+    return;
+  }
+
+  if (pathname === '/permission/v1/currentUser/menus') {
+    stats.menusHits += 1;
+    stats.lastMenusBody = body.toString('utf8');
+    let types = [];
+    try {
+      const parsed = JSON.parse(stats.lastMenusBody);
+      if (Array.isArray(parsed?.type)) types = parsed.type;
+    } catch {}
+    // 模拟真实权限系统：type 含 3 视为渠道管理员菜单，含 1 视为普通运营菜单，其它为空菜单
+    let menus = [];
+    if (types.includes(3)) menus = [{ id: 1, title: '真实渠道管理菜单' }];
+    else if (types.includes(1)) menus = [{ id: 2, title: '真实普通运营菜单' }];
+    res.writeHead(200, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Access-Control-Allow-Origin': req.headers.origin || '*',
+      'Access-Control-Allow-Credentials': 'true',
+      'Cache-Control': 'no-store',
+    });
+    res.end(JSON.stringify({ code: 0, data: { types, menus } }));
     return;
   }
 

@@ -9,7 +9,13 @@ import {
 import { base64ToBytes, bytesToBase64, previewBodyText } from './codec';
 import { getUrlOrigin } from './rules';
 import { buildFetchHeaders, filterResponseHeaders } from './headers';
-import { applyResponseRewrite, findMatchingResponseRules, type ResponseSnapshot } from './response-rewriter';
+import {
+  applyResponseRewrite,
+  findMatchingResponseRules,
+  matchResponseRuleBase,
+  ruleNeedsBody,
+  type ResponseSnapshot,
+} from './response-rewriter';
 
 const HOOK_FLAG = '__NET_FORGE_HOOK_INSTALLED__';
 const ACK_TIMEOUT_MS = 2000;
@@ -74,9 +80,49 @@ export function installPageProxyHook(): void {
     return !!origin && coarseOrigins.has(origin);
   }
 
+  /** 按 URL / Method / Query 粗筛是否存在改写规则（不读取请求体） */
   function hasRewriteRules(method: string, url: string): boolean {
     if (responseRules.length === 0) return false;
-    return findMatchingResponseRules(responseRules, method, url).length > 0;
+    return responseRules.some((r) => matchResponseRuleBase(r, method, url));
+  }
+
+  /**
+   * 非消耗地预读请求体文本，用于 Payload 参数条件匹配。
+   * 绝不消费原始 body 流：Request 走 clone()；字符串 / URLSearchParams / Blob / Buffer 走临时副本；
+   * FormData 遍历键值拼接文本（文件字段只保留文件名，供 exists / contains 判断）；
+   * ReadableStream 等不可克隆流返回 undefined 表示无法预读（调用方按原样放行不拦截）。
+   */
+  async function tryPeekBodyText(
+    input: RequestInfo | URL,
+    init: RequestInit | undefined,
+    method: string,
+  ): Promise<string | undefined> {
+    if (method === 'GET' || method === 'HEAD') return '';
+    try {
+      if (input instanceof Request && !init?.body) {
+        if (input.bodyUsed) return undefined;
+        return await input.clone().text();
+      }
+      const raw: unknown = init?.body;
+      if (raw == null) return '';
+      if (typeof raw === 'string') return raw;
+      if (raw instanceof URLSearchParams) return raw.toString();
+      if (raw instanceof Blob) return await raw.text();
+      if (raw instanceof ArrayBuffer) return new TextDecoder('utf-8').decode(new Uint8Array(raw));
+      if (ArrayBuffer.isView(raw)) {
+        return new TextDecoder('utf-8').decode(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength));
+      }
+      if (raw instanceof FormData) {
+        const sp = new URLSearchParams();
+        raw.forEach((v, k) => {
+          sp.append(k, typeof v === 'string' ? v : `[file:${v.name}]`);
+        });
+        return sp.toString();
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   window.addEventListener('message', (event) => {
@@ -266,8 +312,22 @@ export function installPageProxyHook(): void {
     absoluteUrl: string,
     method: string,
   ): Promise<Response> {
-    if (!hasRewriteRules(method, absoluteUrl)) {
+    const baseMatched = responseRules.filter((r) => matchResponseRuleBase(r, method, absoluteUrl));
+    if (baseMatched.length === 0) {
       return nativeFetch(input, init);
+    }
+
+    // 若有规则要求按请求体 Payload 匹配，先非消耗地预读 body 过滤一次；
+    // body 条件全部不满足的请求直接放行原生 fetch（不进改写、不产生多余日志）。
+    let peekedBodyText: string | undefined;
+    if (baseMatched.some((r) => ruleNeedsBody(r))) {
+      peekedBodyText = await tryPeekBodyText(input, init, method);
+      const fineMatched = findMatchingResponseRules(responseRules, method, absoluteUrl, {
+        bodyText: peekedBodyText ?? '',
+      });
+      if (fineMatched.length === 0) {
+        return nativeFetch(input, init);
+      }
     }
 
     const startedAt = Date.now();
@@ -279,10 +339,16 @@ export function installPageProxyHook(): void {
       headers: filterResponseHeaders(rawRes.headers),
       body: new Uint8Array(arrayBuffer),
     };
+    const reqCt = input instanceof Request
+      ? input.headers.get('content-type') ?? ''
+      : (init?.headers && new Headers(init.headers).get('content-type')) || '';
 
     let rw: ReturnType<typeof applyResponseRewrite>;
     try {
-      rw = applyResponseRewrite(origSnap, responseRules, method, absoluteUrl);
+      rw = applyResponseRewrite(origSnap, responseRules, method, absoluteUrl, undefined, {
+        headers: reqCt ? [['content-type', reqCt]] : [],
+        bodyText: peekedBodyText ?? '',
+      });
     } catch (e) {
       console.warn('[net-forge] 本地直连响应改写异常，已保留原始响应返回:', e);
       rw = { response: origSnap, modified: false, appliedRules: [], warnings: [String(e)] };
@@ -300,6 +366,8 @@ export function installPageProxyHook(): void {
       status: finalStatus,
       statusText: rw.response.statusText,
       elapsedMs: Date.now() - startedAt,
+      reqHeaders: reqCt ? [['content-type', reqCt]] : undefined,
+      reqBodyPreview: peekedBodyText ? peekedBodyText.slice(0, 65536) : undefined,
       resHeaders: rw.response.headers,
       resBodyPreview: previewBodyText(rw.response.body, finalCt),
       resBytes: rw.response.body.byteLength,
@@ -628,6 +696,19 @@ export function installPageProxyHook(): void {
     }
   }
 
+  /** 从已序列化的请求字节生成匹配用文本：FormData 序列化为 multipart 时额外把普通字段展开成表单键值对 */
+  function buildBodyMatchText(rawBody: unknown, reqBody: Uint8Array | undefined): string {
+    if (rawBody instanceof FormData && reqBody && reqBody.byteLength > 0) {
+      const sp = new URLSearchParams();
+      rawBody.forEach((v, k) => {
+        sp.append(k, typeof v === 'string' ? v : `[file:${v.name}]`);
+      });
+      return sp.toString();
+    }
+    if (!reqBody || reqBody.byteLength === 0) return '';
+    return new TextDecoder('utf-8', { fatal: false }).decode(reqBody);
+  }
+
   function runLocalDirectXhr(xhr: XMLHttpRequest, meta: XhrMeta, reqHeaders: Array<[string, string]>, reqBody: Uint8Array | undefined) {
     meta.localController = new AbortController();
     const controller = meta.localController;
@@ -661,7 +742,11 @@ export function installPageProxyHook(): void {
 
         if (meta.done || !meta.usingProxy) return;
 
-        const rw = applyResponseRewrite(origSnap, responseRules, meta.method, meta.url);
+        const bodyText = buildBodyMatchText(meta.originalBody, reqBody);
+        const rw = applyResponseRewrite(origSnap, responseRules, meta.method, meta.url, undefined, {
+          headers: reqHeaders,
+          bodyText,
+        });
         const origCt = origSnap.headers.find(([k]) => k.toLowerCase() === 'content-type')?.[1];
         const finalCt = rw.response.headers.find(([k]) => k.toLowerCase() === 'content-type')?.[1];
         const finalStatus = rw.response.status;
@@ -678,6 +763,7 @@ export function installPageProxyHook(): void {
           statusText: rw.response.statusText,
           elapsedMs: Date.now() - startedAt,
           reqHeaders,
+          reqBodyPreview: bodyText ? previewBodyText(new TextEncoder().encode(bodyText)) : undefined,
           resHeaders: rw.response.headers,
           resBodyPreview: previewBodyText(rw.response.body, finalCt),
           reqBytes: reqBody?.byteLength ?? 0,
@@ -776,25 +862,38 @@ export function installPageProxyHook(): void {
     meta.originalBody = body ?? null;
 
     if (!proxyCandidate) {
-      // 纯本地直连改写模式
-      initProxyModeState(this, meta);
+      // 粗筛命中改写规则：先异步序列化 body 做 Payload 参数精筛；
+      // 若参数条件不满足则完全回退原生 XHR（nativeSend），不经过 fetch 包装。
       const xhr = this;
       (async () => {
+        let bytes: Uint8Array | undefined;
+        let reqHeaders: Array<[string, string]> = [];
         try {
           const merged = mergeXhrHeaders(meta.headers, body ?? undefined);
-          const { bytes, extraHeaders } = await serializeBody(body, meta.method, merged);
+          const ser = await serializeBody(body, meta.method, merged);
+          bytes = ser.bytes;
           const headerMap = new Map<string, string>();
           for (const [k, v] of merged) headerMap.set(k.toLowerCase(), v);
-          for (const [k, v] of extraHeaders) headerMap.set(k.toLowerCase(), v);
-          const reqHeaders = buildFetchHeaders(Array.from(headerMap.entries()));
-          if (meta.done || !meta.usingProxy) return;
-          runLocalDirectXhr(xhr, meta, reqHeaders, bytes);
+          for (const [k, v] of ser.extraHeaders) headerMap.set(k.toLowerCase(), v);
+          reqHeaders = buildFetchHeaders(Array.from(headerMap.entries()));
         } catch {
-          if (!meta.done) {
-            fallbackToNativeXhr(xhr, meta);
-          }
+          // 序列化异常时不拦截，按原生请求处理
+          nativeSend.call(xhr, body ?? null);
+          return;
         }
-      })();
+
+        const bodyText = buildBodyMatchText(body ?? null, bytes);
+        if (findMatchingResponseRules(responseRules, meta.method, meta.url, { bodyText }).length === 0) {
+          nativeSend.call(xhr, body ?? null);
+          return;
+        }
+
+        initProxyModeState(xhr, meta);
+        if (meta.done || !meta.usingProxy) return;
+        runLocalDirectXhr(xhr, meta, reqHeaders, bytes);
+      })().catch(() => {
+        nativeSend.call(xhr, body ?? null);
+      });
       return;
     }
 
@@ -840,13 +939,18 @@ export function installPageProxyHook(): void {
 
       if (!res.handled) {
         if (rewriteCandidate) {
-          // 后台未接管（例如无代发权限），转本地直连改写尝试（跨域若无 CORS 会自然触发 error）
+          // 后台未接管（例如无代发权限），转本地直连改写尝试（先按 Payload 参数精筛，不满足则回退原生 XHR）
           (async () => {
             const merged = mergeXhrHeaders(meta.headers, body ?? undefined);
             const { bytes, extraHeaders } = await serializeBody(body, meta.method, merged);
             const hm = new Map<string, string>();
             for (const [k, v] of merged) hm.set(k.toLowerCase(), v);
             for (const [k, v] of extraHeaders) hm.set(k.toLowerCase(), v);
+            const bodyText = buildBodyMatchText(body ?? null, bytes);
+            if (findMatchingResponseRules(responseRules, meta.method, meta.url, { bodyText }).length === 0) {
+              fallbackToNativeXhr(xhr, meta);
+              return;
+            }
             runLocalDirectXhr(xhr, meta, buildFetchHeaders(Array.from(hm.entries())), bytes);
           })().catch(() => {
             if (!meta.done) fallbackToNativeXhr(xhr, meta);

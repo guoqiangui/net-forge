@@ -27,6 +27,25 @@ export type RewriteActionType =
 
 export type JsonValueType = 'string' | 'number' | 'boolean' | 'json';
 
+/** 参数匹配操作符 */
+export type ParamMatchOp =
+  | 'eq' // 等于（按值类型严格比较，数组/对象深比较）
+  | 'neq' // 不等于
+  | 'contains' // 字符串包含（或数组元素包含）
+  | 'gt' // 数值大于
+  | 'lt' // 数值小于
+  | 'regex' // 正则匹配（转为字符串后匹配）
+  | 'exists' // 字段存在
+  | 'notExists'; // 字段不存在
+
+/** 条件匹配项：key 对 Query 是参数名，对 Payload 是 JSON 路径（如 type、data.type） */
+export interface ParamCondition {
+  key: string;
+  op: ParamMatchOp;
+  valueType?: JsonValueType;
+  value?: string;
+}
+
 export interface RewriteAction {
   type: RewriteActionType;
   /** setStatus: 100~599 */
@@ -61,6 +80,14 @@ export interface ResponseRule {
   onlyWhenStatus?: number | null;
   /** true 时命中并执行本规则动作后，不再继续执行后面命中的改写规则（适合精确 Mock 置顶短路） */
   stopOnMatch?: boolean;
+  /** 可选：URL Query 参数匹配条件（全部满足才算命中） */
+  queryConditions?: ParamCondition[];
+  /** 可选：请求体 Payload 匹配条件（JSON 路径匹配或表单字段匹配，全部满足才算命中） */
+  bodyConditions?: ParamCondition[];
+  /** 可选：请求体原文匹配字符串（非正则） */
+  bodyContains?: string;
+  /** 可选：请求体原文正则 */
+  bodyRegex?: string;
   actions: RewriteAction[];
 }
 

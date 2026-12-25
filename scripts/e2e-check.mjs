@@ -775,6 +775,160 @@ async function main() {
       adminRolesResult,
     );
 
+    // --- 6.7 参数匹配：URL + Payload（type 为数组 [3]）与 URL Query ---
+    console.log('\n【6.7】验证 Payload 参数匹配（type=[3] 才改，type=[1] 保持原生）与 URL 参数匹配');
+    await opt.bringToFront();
+    await opt.click('button.tab-btn:has-text("响应改写")');
+    await opt.click('[data-testid="new-rewrite-rule"]');
+    await opt.fill('[data-testid="rw-name"]', '菜单仅匹配type3');
+    await opt.fill('[data-testid="rw-url-pattern"]', `${API_ORIGIN}/permission/v1/currentUser/menus`);
+    await opt.locator('.method-chips .chip', { hasText: 'POST' }).click();
+
+    // 使用「粘贴示例 JSON 自动提取条件」一键生成 type 等于 [3] 的条件
+    await opt.click('[data-testid="btn-toggle-payload-import"]');
+    await opt.fill('[data-testid="payload-import-text"]', '{"type":[3]}');
+    await opt.click('[data-testid="btn-apply-payload-import"]');
+    const autoKey = await opt.inputValue('[data-testid="body-cond-key-0"]');
+    const autoVt = await opt.locator('[data-testid="body-cond-vt-0"]').inputValue();
+    const autoVal = await opt.inputValue('[data-testid="body-cond-value-0"]');
+    check(
+      autoKey === 'type' && autoVt === 'json' && autoVal === '[3]',
+      '粘贴 {"type":[3]} 自动提取为「type 等于 JSON [3]」条件',
+      { autoKey, autoVt, autoVal },
+    );
+
+    // 动作 0 改为修改 JSON data.menus
+    await opt.selectOption('[data-testid="action-type-0"]', 'jsonPath');
+    await opt.fill('[data-testid="action-path-0"]', 'data.menus');
+    await opt.selectOption('[data-testid="action-valuetype-0"]', 'json');
+    await opt.fill('[data-testid="action-value-0"]', '[{"id":99,"title":"模拟超级菜单"}]');
+    await opt.click('[data-testid="save-response-rule"]');
+    await sleep(900);
+
+    // 在规则列表中能看到筛选条件标签
+    await opt.click('button.tab-btn:has-text("响应改写")');
+    await sleep(300);
+    const condChipText = await opt.locator('.cond-chip').allInnerTexts();
+    check(condChipText.some((t) => t.includes('type') && t.includes('[3]')), '规则列表显示参数筛选标签（Payload type 等于 [3]）', condChipText);
+
+    await corsPage.bringToFront();
+    const statsBeforeMenus = await fetch(`${API_NODE_ORIGIN}/api/stats`).then((r) => r.json()).then((j) => j.stats);
+    const menusFetchResults = await corsPage.evaluate(async (api) => {
+      const post = async (bodyObj) => {
+        const r = await fetch(`${api}/permission/v1/currentUser/menus`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'include',
+          body: JSON.stringify(bodyObj),
+        });
+        return (await r.json()).data;
+      };
+      return {
+        t3: await post({ type: [3] }),
+        t1: await post({ type: [1] }),
+        num3: await post({ type: 3 }),
+      };
+    }, API_ORIGIN);
+    const statsAfterMenus = await fetch(`${API_NODE_ORIGIN}/api/stats`).then((r) => r.json()).then((j) => j.stats);
+    check(
+      menusFetchResults.t3.menus?.[0]?.title === '模拟超级菜单',
+      'Payload 匹配 fetch：POST body 为 {"type":[3]} 时返回改写后的菜单',
+      menusFetchResults.t3,
+    );
+    check(
+      menusFetchResults.t1.menus?.[0]?.title === '真实普通运营菜单' &&
+        Array.isArray(menusFetchResults.num3.menus) &&
+        menusFetchResults.num3.menus.length === 0,
+      'Payload 不匹配（type=[1] 或数字 3）时完全走原生请求，返回服务端真实结果',
+      { t1: menusFetchResults.t1, num3: menusFetchResults.num3 },
+    );
+    check(
+      statsAfterMenus.menusHits - statsBeforeMenus.menusHits === 3,
+      '3 个请求均真实到达服务端（非本地短路 Mock），改写只作用于命中的响应',
+      { before: statsBeforeMenus.menusHits, after: statsAfterMenus.menusHits },
+    );
+
+    // XHR（axios 路径）同样验证
+    const menusXhrResults = await corsPage.evaluate(async (api) => {
+      const send = (payload) =>
+        new Promise((resolve) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open('POST', `${api}/permission/v1/currentUser/menus`, true);
+          xhr.setRequestHeader('Content-Type', 'application/json');
+          xhr.onreadystatechange = () => {
+            if (xhr.readyState === 4) {
+              try { resolve(JSON.parse(xhr.responseText).data); } catch (e) { resolve({ err: String(e), raw: xhr.responseText }); }
+            }
+          };
+          xhr.send(payload);
+        });
+      return { t3: await send(JSON.stringify({ type: [3] })), t1: await send(JSON.stringify({ type: [1] })) };
+    }, API_ORIGIN);
+    check(
+      menusXhrResults.t3.menus?.[0]?.title === '模拟超级菜单' &&
+        menusXhrResults.t1.menus?.[0]?.title === '真实普通运营菜单',
+      'Payload 匹配 XHR（axios）：type=[3] 命中改写，type=[1] 原生直连不受影响',
+      menusXhrResults,
+    );
+
+    // 传入 Request 对象时 clone 预读不消耗原 body
+    const reqCloneSafe = await corsPage.evaluate(async (api) => {
+      const req = new Request(`${api}/permission/v1/currentUser/menus`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{"type":[1]}',
+      });
+      const r = await fetch(req);
+      const j = await r.json();
+      return j.data.menus?.[0]?.title;
+    }, API_ORIGIN);
+    check(reqCloneSafe === '真实普通运营菜单', '传入 Request 对象时预读 payload 使用 clone() 不消耗原请求流', reqCloneSafe);
+
+    // Query 参数匹配测试
+    await opt.bringToFront();
+    await opt.click('button.tab-btn:has-text("响应改写")');
+    await opt.click('[data-testid="new-rewrite-rule"]');
+    await opt.fill('[data-testid="rw-name"]', 'Query参数匹配测试');
+    await opt.fill('[data-testid="rw-url-pattern"]', `${API_ORIGIN}/api/cors-me`);
+    await opt.click('[data-testid="btn-add-query-cond"]');
+    await opt.fill('[data-testid="query-cond-key-0"]', 'scope');
+    await opt.selectOption('[data-testid="query-cond-vt-0"]', 'string');
+    await opt.fill('[data-testid="query-cond-value-0"]', 'special');
+    await opt.selectOption('[data-testid="action-type-0"]', 'jsonPath');
+    await opt.fill('[data-testid="action-path-0"]', 'data.name');
+    await opt.selectOption('[data-testid="action-valuetype-0"]', 'string');
+    await opt.fill('[data-testid="action-value-0"]', 'QueryHit');
+    await opt.click('[data-testid="save-response-rule"]');
+    await sleep(900);
+
+    await corsPage.bringToFront();
+    const queryResults = await corsPage.evaluate(async (api) => {
+      const a = await (await fetch(`${api}/api/cors-me?scope=special`)).json();
+      const b = await (await fetch(`${api}/api/cors-me?scope=other`)).json();
+      return { specialName: a.data.name, otherName: b.data.name };
+    }, API_ORIGIN);
+    check(
+      queryResults.specialName === 'QueryHit' && queryResults.otherName === 'Bob',
+      'URL Query 参数匹配：?scope=special 命中改写，?scope=other 返回原始数据',
+      queryResults,
+    );
+
+    // 清理参数匹配测试规则
+    await opt.bringToFront();
+    await opt.click('button.tab-btn:has-text("响应改写")');
+    await sleep(300);
+    for (let i = 0; i < (await opt.locator('.rw-table tbody tr').count()); i++) {
+      const row = opt.locator('.rw-table tbody tr').nth(i);
+      const txt = await row.innerText();
+      if (txt.includes('菜单仅匹配type3') || txt.includes('Query参数匹配测试')) {
+        opt.once('dialog', (d) => d.accept());
+        await row.locator('button:has-text("删除")').click();
+        await sleep(400);
+        i--;
+      }
+    }
+    await sleep(500);
+
     // 清理 CORS 测试规则，避免影响后续用例
     await opt.bringToFront();
     await opt.click('button.tab-btn:has-text("响应改写")');

@@ -186,6 +186,10 @@ export function useNetForge() {
         methods: input.methods ? input.methods.map((m) => m.toUpperCase()) : [],
         onlyWhenStatus: input.onlyWhenStatus ?? null,
         stopOnMatch: !!input.stopOnMatch,
+        queryConditions: (input.queryConditions ?? []).map((c) => ({ ...c })),
+        bodyConditions: (input.bodyConditions ?? []).map((c) => ({ ...c })),
+        bodyContains: input.bodyContains ?? '',
+        bodyRegex: input.bodyRegex ?? '',
         actions: (input.actions ?? []).map((a) => ({ ...a })),
       });
       const idx = list.findIndex((r) => r.id === normalized.id);

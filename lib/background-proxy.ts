@@ -153,9 +153,12 @@ export async function executeProxyRequest(
       body: new Uint8Array(arrayBuffer),
     };
 
-    // 响应改写（纯函数，命中启用的改写规则才改动）
+    // 响应改写（纯函数，命中启用的改写规则才改动；支持请求体 Query/Payload 条件匹配）
     const rw: RewriteResult = ctx.responseRules?.length
-      ? applyResponseRewrite(origSnap, ctx.responseRules, method, payload.url)
+      ? applyResponseRewrite(origSnap, ctx.responseRules, method, payload.url, undefined, {
+          headers: reqHeaders,
+          bodyText: reqBodyBytes && reqBodyBytes.byteLength > 0 ? new TextDecoder('utf-8').decode(reqBodyBytes) : '',
+        })
       : { response: origSnap, modified: false, appliedRules: [], warnings: [] };
 
     const finalSnap = rw.response;

@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from 'vue';
 import { browser } from 'wxt/browser';
 import { useNetForge } from '@/lib/useNetForge';
 import type { CorsRule } from '@/lib/types';
-import { summarizeAction } from '@/lib/response-rewriter';
+import { summarizeAction, summarizeRuleConditions } from '@/lib/response-rewriter';
 
 const {
   rules,
@@ -194,6 +194,9 @@ async function handleDeleteRewrite(id: string, name: string) {
             <div class="rule-sub" :title="`${rule.urlPattern}｜${firstActionSummary(rule)}`">
               {{ rule.urlPattern }}
               <span v-if="firstActionSummary(rule)" class="rw-summary"> · {{ firstActionSummary(rule) }}</span>
+            </div>
+            <div v-if="summarizeRuleConditions(rule).length" class="rw-conds" :title="summarizeRuleConditions(rule).join(' 且 ')">
+              筛选：{{ summarizeRuleConditions(rule).join(' 且 ') }}
             </div>
           </div>
           <button
@@ -606,6 +609,19 @@ async function handleDeleteRewrite(id: string, name: string) {
 }
 .rw-summary {
   color: #7c3aed;
+}
+.rw-conds {
+  font-size: 10.5px;
+  color: #3730a3;
+  background: #eef2ff;
+  border-radius: 3px;
+  padding: 1px 4px;
+  margin-top: 2px;
+  display: inline-block;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .rule-action {
   display: flex;

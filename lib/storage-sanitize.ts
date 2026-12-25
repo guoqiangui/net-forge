@@ -1,4 +1,4 @@
-import type { CorsRule, ResponseRule, RewriteAction } from './types';
+import type { CorsRule, ParamCondition, ParamMatchOp, ResponseRule, RewriteAction } from './types';
 
 /**
  * 纯函数：消除 Vue 响应式 Proxy 与类数组脏数据，确保存进 chrome.storage 的都是原生数组/对象。
@@ -52,6 +52,21 @@ export function sanitizeResponseRule(r: Partial<ResponseRule> & Record<string, u
     .filter((a) => a && typeof a === 'object' && typeof (a as RewriteAction).type === 'string')
     .map((a) => toPlainJson(a as RewriteAction));
 
+  const validOps = new Set<ParamMatchOp>(['eq', 'neq', 'contains', 'gt', 'lt', 'regex', 'exists', 'notExists']);
+  const sanitizeConds = (raw: unknown): ParamCondition[] =>
+    ensureArray<unknown>(raw)
+      .filter((c) => c && typeof c === 'object' && typeof (c as ParamCondition).key === 'string')
+      .map((c) => {
+        const cond = toPlainJson(c as ParamCondition);
+        return {
+          key: String(cond.key).trim(),
+          op: validOps.has(cond.op) ? cond.op : 'eq',
+          valueType: cond.valueType ?? 'string',
+          value: cond.value != null ? String(cond.value) : '',
+        };
+      })
+      .filter((c) => c.key.length > 0);
+
   return {
     ...plain,
     id: typeof plain.id === 'string' ? plain.id : '',
@@ -61,6 +76,10 @@ export function sanitizeResponseRule(r: Partial<ResponseRule> & Record<string, u
     methods: ensureArray<unknown>(plain.methods).map((m) => String(m).toUpperCase()),
     onlyWhenStatus: typeof plain.onlyWhenStatus === 'number' ? plain.onlyWhenStatus : null,
     stopOnMatch: !!plain.stopOnMatch,
+    queryConditions: sanitizeConds(plain.queryConditions),
+    bodyConditions: sanitizeConds(plain.bodyConditions),
+    bodyContains: typeof plain.bodyContains === 'string' ? plain.bodyContains : '',
+    bodyRegex: typeof plain.bodyRegex === 'string' ? plain.bodyRegex : '',
     actions,
   };
 }

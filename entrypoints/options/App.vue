@@ -3,7 +3,7 @@ import { computed, onMounted, ref } from 'vue';
 import { browser } from 'wxt/browser';
 import type { CorsRule, ProxyLogEntry, ResponseRule, RewriteAction } from '@/lib/types';
 import { useNetForge } from '@/lib/useNetForge';
-import { createDefaultAction, summarizeAction } from '@/lib/response-rewriter';
+import { createDefaultAction, summarizeAction, summarizeRuleConditions } from '@/lib/response-rewriter';
 import { normalizeTargetOrigin } from '@/lib/rules';
 import RuleForm from './components/RuleForm.vue';
 import ResponseRuleForm from './components/ResponseRuleForm.vue';
@@ -509,6 +509,9 @@ onMounted(async () => {
                       </button>
                     </div>
                   </template>
+                  <div v-if="summarizeRuleConditions(r).length" class="cond-chips">
+                    <span v-for="(c, i) in summarizeRuleConditions(r)" :key="i" class="cond-chip" :title="c">{{ c }}</span>
+                  </div>
                   <div class="muted small">
                     {{ r.methods.length ? r.methods.join(', ') : '全部方法' }}
                     <template v-if="r.onlyWhenStatus != null"> · 仅当状态={{ r.onlyWhenStatus }}</template>
@@ -846,6 +849,22 @@ tr.disabled td {
   margin-left: 6px;
   padding: 2px 8px;
   font-size: 12px;
+}
+.cond-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+.cond-chip {
+  background: #eef2ff;
+  color: #3730a3;
+  border: 1px solid #c7d2fe;
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  word-break: break-all;
 }
 .action-chip {
   background: #f1f5f9;
