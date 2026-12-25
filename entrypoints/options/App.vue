@@ -338,16 +338,20 @@ async function handleSaveAndAuthorize(input: Partial<CorsRule> & { id?: string }
   border-bottom: 1px solid #e2e8f0;
   padding: 18px 32px;
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
+  gap: 12px 20px;
 }
 .brand {
   display: flex;
   align-items: center;
   gap: 14px;
+  min-width: 0;
 }
 .logo {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   justify-content: center;
   width: 44px;
@@ -421,7 +425,8 @@ h1 {
   border-bottom: 1px solid #e2e8f0;
   padding: 0 32px;
   display: flex;
-  gap: 24px;
+  flex-wrap: wrap;
+  gap: 4px 24px;
 }
 .tab-btn {
   background: none;
@@ -432,6 +437,8 @@ h1 {
   color: #64748b;
   border-bottom: 2px solid transparent;
   display: flex;
+  flex-shrink: 0;
+  white-space: nowrap;
   align-items: center;
   gap: 6px;
 }
@@ -452,10 +459,11 @@ h1 {
 }
 .section-head {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: flex-start;
   margin-bottom: 18px;
-  gap: 20px;
+  gap: 14px 20px;
 }
 h2 {
   margin: 0 0 6px;
@@ -482,9 +490,10 @@ code {
   padding: 12px 16px;
   margin-bottom: 16px;
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 16px;
+  gap: 12px 16px;
   font-size: 13px;
 }
 .empty-card {
@@ -502,10 +511,11 @@ code {
   background: #fff;
   border: 1px solid #e2e8f0;
   border-radius: 10px;
-  overflow: hidden;
+  overflow-x: auto;
 }
 .rules-table {
   width: 100%;
+  min-width: 760px;
   border-collapse: collapse;
 }
 .rules-table th {

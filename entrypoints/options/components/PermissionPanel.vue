@@ -114,14 +114,19 @@ function submitManual() {
 <style scoped>
 .info-card {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
-  gap: 20px;
+  gap: 16px 20px;
   background: #fff;
   border: 1px solid #fcd34d;
   border-radius: 10px;
   padding: 18px 20px;
   margin-bottom: 16px;
+}
+.info-main {
+  flex: 1;
+  min-width: 220px;
 }
 .info-card.active {
   border-color: #86efac;
@@ -131,6 +136,7 @@ function submitManual() {
   font-weight: 700;
   font-size: 15px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
 }
@@ -161,8 +167,13 @@ h3 {
 }
 .manual-form {
   display: flex;
+  flex-wrap: wrap;
   gap: 10px;
   margin-top: 12px;
+}
+.manual-form .input {
+  flex: 1;
+  min-width: 200px;
 }
 .port-note {
   margin-top: 10px;
@@ -191,12 +202,17 @@ h3 {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 12px;
   padding: 12px 0;
   border-top: 1px solid #f1f5f9;
+}
+.perm-item > div {
+  min-width: 0;
 }
 .perm-title {
   font-weight: 600;
   font-size: 14px;
+  word-break: break-all;
 }
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;

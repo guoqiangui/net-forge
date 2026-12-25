@@ -82,7 +82,8 @@ async function copyCurl(log: ProxyLogEntry) {
       暂无代发请求记录。在已授权的网页发起命中规则的 fetch / XHR 请求后，这里会实时显示详情。
     </div>
 
-    <table v-else class="log-table">
+    <div v-else class="log-table-wrap">
+      <table class="log-table">
       <thead>
         <tr>
           <th style="width: 90px">时间</th>
@@ -138,15 +139,21 @@ async function copyCurl(log: ProxyLogEntry) {
           </tr>
         </template>
       </tbody>
-    </table>
+      </table>
+    </div>
   </div>
 </template>
 
 <style scoped>
+.log-table-wrap {
+  overflow-x: auto;
+}
 .toolbar {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: center;
+  gap: 10px;
   margin-bottom: 14px;
 }
 .left {
